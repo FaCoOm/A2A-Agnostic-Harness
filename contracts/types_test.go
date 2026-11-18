@@ -89,6 +89,18 @@ func TestValidateRequest(t *testing.T) {
 			name:   "invalid model identifier",
 			mutate: func(r *DelegationRequest) { r.Model = "model;rm -rf" },
 		},
+		{
+			name:   "invalid resumeSessionId",
+			mutate: func(r *DelegationRequest) { r.ResumeSessionID = "../bad-session" },
+		},
+		{
+			name:   "invalid retentionPolicy",
+			mutate: func(r *DelegationRequest) { r.RetentionPolicy = "never-delete" },
+		},
+		{
+			name:   "negative maxOutputBytes",
+			mutate: func(r *DelegationRequest) { r.MaxOutputBytes = -1 },
+		},
 	}
 
 	for _, tc := range cases {
@@ -146,5 +158,9 @@ func TestStatusAndRouteMethods(t *testing.T) {
 	}
 	if StatusPending.IsTerminal() || StatusWorking.IsTerminal() || StatusInputRequired.IsTerminal() || StatusUnknown.IsTerminal() {
 		t.Fatalf("expected pending/working/input-required/unknown to be non-terminal")
+	}
+
+	if !RetentionAlwaysClean.IsValid() || !RetentionKeepOnFailure.IsValid() || !RetentionKeepUntilAccepted.IsValid() || RetentionPolicy("invalid").IsValid() {
+		t.Fatalf("unexpected retention policy validity check result")
 	}
 }

@@ -80,9 +80,19 @@ Observed NDJSON notifications during a real read-only prompt (`"Reply with the s
    - **Confirmed Credential Policy (`profiles/agy/default-profile.json`):** Caller Bearer tokens remain completely separate from AGY provider authentication. Automated/multi-caller orchestration uses enterprise/API auth methods (`gemini-api-key`, `oauth-business`, `agent-platform`), while `oauth-personal` is restricted to local single-owner qualification.
 
 ### 3.5 Live End-to-End Dual-Route Verification (`18 November 2026`)
-Both caller-facing routes were verified end-to-end against live `agy.EXE` `1.5.10` (`gemini-3.8-flash`) inside isolated detached Git worktrees pinned to `0fc17dc34aa0be7464045642594896b29c5058ad`:
-- **Direct ACP (`delegate --route acp`):** Returned `executionStatus: "completed"`, `agySessionId: "36e2f832-01fb-4587-bf32-d109ba3cba38"`, `summary: "ACP_LIVE_OK"`.
-- **AGY-Backed A2A 1.0 (`serve-a2a` + `delegate --route a2a`):** Verified `GET /.well-known/agent-card.json` (`protocolVersion: "1.0"`), Bearer authentication, and `POST /a2a` (`SendMessage` with `A2A-Version: 1.0`), returning `executionStatus: "completed"`, `agySessionId: "9928ffd4-100f-4a17-a87a-b25fa9798f3c"`, `summary: "A2A_LIVE_OK"`.
+Both caller-facing routes were verified end-to-end against live `agy.EXE` `1.5.10` (`gemini-3.8-flash`) inside isolated detached Git worktrees:
+- **Milestone 1 Read-Only Review (`0fc17dc34aa0be7464045642594896b29c5058ad`):**
+  - Direct ACP (`delegate --route acp`): `executionStatus: "completed"`, `agySessionId: "36e2f832-01fb-4587-bf32-d109ba3cba38"`, `summary: "ACP_LIVE_OK"`.
+  - AGY-Backed A2A 1.0 (`serve-a2a` + `delegate --route a2a`): `GET /.well-known/agent-card.json` (`1.0`), Bearer auth, and `POST /a2a` (`SendMessage` with `A2A-Version: 1.0`), returning `executionStatus: "completed"`, `agySessionId: "9928ffd4-100f-4a17-a87a-b25fa9798f3c"`, `summary: "A2A_LIVE_OK"`.
+- **Milestone 2 & 3 Controlled Edits (`625f74f5c7899fcf4aa25d1de400545bf95242d6`, `workspace-patch` + `git-diff-check`):**
+  - Direct ACP (`delegate --route acp --operation implement`): `a2aTaskId: "task-315d62ace35f4886"`, `agySessionId: "1bf06e8f-e76d-4252-a775-d3b09564578d"`, `executionStatus: "completed"`, `validationStatus: "passed"` (`git diff --check` in 42ms), added `MILESTONE2_NOTE.md` (`sha256: 92fab68528104a75c7575a0173336f022e876251c34d122d5cf85c1a7fb8cdca`), `apply-patch --dry-run` clean against `625f74f`, main checkout untouched.
+  - AGY-Backed A2A 1.0 (`serve-a2a` + `delegate --route a2a --operation implement`): `a2aTaskId: "task-fcc53c4a0de6abb4"`, `agySessionId: "e632b11d-2d56-45d7-acc9-3388a846da71"`, `executionStatus: "completed"`, `validationStatus: "passed"` (`git diff --check` in 32ms), added `MILESTONE3_NOTE.md` (`sha256: 20516fddc786ca8737c6f0f7c778e7b0af0244ffbbe221645b8f076c00a97994`), `apply-patch --dry-run` clean against `625f74f`, main checkout untouched.
+
+### 3.6 Milestone 2 & 3 Reliability & Conformance Guarantees
+- **Patch Integrity & Acceptance (`internal/artifacts/`, `cmd/agy-harness`):** `VerifyPatchApplies` (`git apply --check --binary` on an ephemeral base worktree), `ApplyPatch`, and CLI `apply-patch --dry-run` / `--accept`.
+- **Retention & Crash Preservation (`internal/coordinator/`):** `RetentionAlwaysClean`, `RetentionKeepOnFailure`, and `RetentionKeepUntilAccepted`; worker crashes or `ErrTransportLost` preserve partial text and partial `ChangePackage` diffs under `executionStatus: "unknown"`.
+- **Session Continuation & Output Bounds (`internal/acp/`, `internal/coordinator/`):** `ResumeSession` (`session/resume` -> `session/load` fallback) discloses `sessionRestored: false` + `sessionResetReason` on restoration failure; `SetMaxOutputBytes` cancels runaway turns with `ErrOutputLimitExceeded`.
+- **A2A 1.0 Sequence-Bound Approvals (`internal/a2a/`):** `AnswerQuestion` RPC method and `approval-question` task artifacts bind approvals to `(taskId, attemptId, questionId, sequence)` across A2A callers with replay protection.
 
 ---
 
@@ -115,7 +125,7 @@ A2A-Agnostic-Harness/
 ├── .gitignore
 ├── go.mod                                  # github.com/FaCoOm/A2A-Agnostic-Harness (Go 1.26)
 ├── README.md
-├── cmd/agy-harness/main.go                 # CLI: qualify, delegate, serve-a2a
+├── cmd/agy-harness/main.go                 # CLI: qualify, delegate, serve-a2a, reconcile, apply-patch
 ├── contracts/
 │   ├── delegation-request.schema.json      # development.delegation.v1 JSON Schema
 │   ├── result-manifest.schema.json         # development.result.v1 JSON Schema

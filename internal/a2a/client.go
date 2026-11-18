@@ -103,6 +103,15 @@ func (c *Client) CancelTask(ctx context.Context, taskID string) (*Task, error) {
 	return &out, nil
 }
 
+// AnswerQuestion delivers a sequence-bound ApprovalAnswer for a pending input-required task.
+func (c *Client) AnswerQuestion(ctx context.Context, ans contracts.ApprovalAnswer) (*Task, error) {
+	var out Task
+	if err := c.rpcCall(ctx, "AnswerQuestion", ans, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // Delegate satisfies coordinator.A2ADispatcher by submitting a blocking SendMessage
 // and extracting the ResultManifest from the task's result-manifest artifact.
 func (c *Client) Delegate(ctx context.Context, req contracts.DelegationRequest) (*contracts.ResultManifest, error) {

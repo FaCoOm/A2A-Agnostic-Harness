@@ -124,6 +124,7 @@ func TestMarkWorkingStaleAttemptTerminalAndAcceptance(t *testing.T) {
 			Route:        rec.Route,
 			WorkspaceID:  "repo-a",
 			AGYSessionID: "agy-sess-1",
+			A2ATaskID:    "remote-a2a-task-77",
 		},
 		ExecutionStatus:  contracts.StatusCompleted,
 		ValidationStatus: contracts.ValidationPassed,
@@ -142,8 +143,12 @@ func TestMarkWorkingStaleAttemptTerminalAndAcceptance(t *testing.T) {
 		t.Fatalf("CompleteAttempt failed: %v", err)
 	}
 
-	// Independent lead acceptance update
-	accRec, err := s.SetAcceptance("alice", rec.TaskID, contracts.AcceptanceAccepted)
+	// Independent lead acceptance update (also verifying lookup by remote A2ATaskID)
+	byRemote, err := s.GetTask("alice", "remote-a2a-task-77")
+	if err != nil || byRemote.TaskID != rec.TaskID {
+		t.Fatalf("expected GetTask by remote A2ATaskID to resolve %s, got %+v err=%v", rec.TaskID, byRemote, err)
+	}
+	accRec, err := s.SetAcceptance("alice", "remote-a2a-task-77", contracts.AcceptanceAccepted)
 	if err != nil || accRec.Manifest.AcceptanceStatus != contracts.AcceptanceAccepted {
 		t.Fatalf("SetAcceptance failed: %+v err=%v", accRec, err)
 	}

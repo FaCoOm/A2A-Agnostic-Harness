@@ -234,6 +234,8 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request, principalID s
 		s.handleGetTask(w, principalID, req.ID, req.Params)
 	case "CancelTask":
 		s.handleCancelTask(w, principalID, req.ID, req.Params)
+	case "AnswerQuestion":
+		s.handleAnswerQuestion(w, principalID, req.ID, req.Params)
 	default:
 		writeRPCError(w, http.StatusBadRequest, req.ID, -32601, fmt.Sprintf("method %q not found", req.Method))
 	}
@@ -266,6 +268,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request, princ
 
 	opts := coordinator.ExecOptions{CleanupWorktree: s.cleanupWorktrees}
 	if !blocking {
+		opts.InteractiveApprovals = true
 		rec, _, err := s.coord.SubmitAsync(r.Context(), principalID, delReq, contracts.RouteACP, opts)
 		if err != nil {
 			s.writeCoordinatorError(w, id, err)
@@ -357,6 +360,20 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, principalID string, id 
 	writeRPCResult(w, id, taskFromRecord(rec))
 }
 
+func (s *Server) handleAnswerQuestion(w http.ResponseWriter, principalID string, id json.RawMessage, rawParams json.RawMessage) {
+	var ans contracts.ApprovalAnswer
+	if err := json.Unmarshal(rawParams, &ans); err != nil || ans.TaskID == "" || ans.QuestionID == "" || ans.Sequence <= 0 {
+		writeRPCError(w, http.StatusBadRequest, id, -32602, "valid ApprovalAnswer (taskId, attemptId, questionId, sequence) is required")
+		return
+	}
+	rec, err := s.coord.AnswerQuestion(principalID, ans)
+	if err != nil {
+		s.writeCoordinatorError(w, id, err)
+		return
+	}
+	writeRPCResult(w, id, taskFromRecord(rec))
+}
+
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principalID string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -424,7 +441,8 @@ func (s *Server) writeCoordinatorError(w http.ResponseWriter, id json.RawMessage
 		writeRPCError(w, http.StatusNotFound, id, -32004, err.Error())
 	case errors.Is(err, store.ErrUnauthorized):
 		writeRPCError(w, http.StatusForbidden, id, -32003, err.Error())
-	case errors.Is(err, store.ErrPayloadMismatch), errors.Is(err, store.ErrRouteConflict):
+	case errors.Is(err, store.ErrPayloadMismatch), errors.Is(err, store.ErrRouteConflict),
+		errors.Is(err, store.ErrApprovalReplay), errors.Is(err, store.ErrStaleAttempt):
 		writeRPCError(w, http.StatusConflict, id, -32602, err.Error())
 	default:
 		writeRPCError(w, http.StatusBadRequest, id, -32602, err.Error())
@@ -435,6 +453,17 @@ func taskFromRecord(rec *store.TaskRecord) Task {
 	if rec.Manifest != nil {
 		return taskFromManifest(rec.Manifest)
 	}
+	var artifacts []Artifact
+	for _, q := range rec.Questions {
+		if !q.Answered {
+			rawQ, _ := json.Marshal(q)
+			artifacts = append(artifacts, Artifact{
+				ArtifactID: "question-" + q.QuestionID,
+				Name:       "approval-question",
+				Parts:      []Part{{Kind: "data", Data: rawQ}},
+			})
+		}
+	}
 	return Task{
 		ID:        rec.TaskID,
 		ContextID: rec.ContextID,
@@ -442,6 +471,7 @@ func taskFromRecord(rec *store.TaskRecord) Task {
 			State:     string(rec.Status),
 			Timestamp: rec.UpdatedAt.Format(time.RFC3339),
 		},
+		Artifacts: artifacts,
 	}
 }
 

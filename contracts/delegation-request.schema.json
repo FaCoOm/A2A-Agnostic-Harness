@@ -30,6 +30,18 @@
     "linkedFromTaskId": {
       "type": "string"
     },
+    "resumeSessionId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,128}$"
+    },
+    "retentionPolicy": {
+      "type": "string",
+      "enum": ["always-clean", "keep-on-failure", "keep-until-accepted"]
+    },
+    "maxOutputBytes": {
+      "type": "integer",
+      "minimum": 0
+    },
     "operation": {
       "type": "string",
       "enum": ["review", "implement", "validate"]

@@ -81,6 +81,20 @@ const (
 	AcceptanceRejected AcceptanceStatus = "rejected"
 )
 
+// RetentionPolicy governs whether an isolated execution worktree is deleted or preserved.
+type RetentionPolicy string
+
+const (
+	RetentionAlwaysClean        RetentionPolicy = "always-clean"
+	RetentionKeepOnFailure      RetentionPolicy = "keep-on-failure"
+	RetentionKeepUntilAccepted  RetentionPolicy = "keep-until-accepted"
+)
+
+// IsValid reports whether p is an empty or recognized retention policy.
+func (p RetentionPolicy) IsValid() bool {
+	return p == "" || p == RetentionAlwaysClean || p == RetentionKeepOnFailure || p == RetentionKeepUntilAccepted
+}
+
 // IdentityRecord keeps all protocol, session, request, attempt, and workspace identifiers distinct.
 type IdentityRecord struct {
 	PrincipalID  string `json:"principalId"`
@@ -108,18 +122,21 @@ type ContextSpec struct {
 
 // DelegationRequest represents a bounded assignment under development.delegation.v1.
 type DelegationRequest struct {
-	SchemaVersion     string        `json:"schemaVersion"`
-	RequestID         string        `json:"requestId"`
-	ContextID         string        `json:"contextId,omitempty"`
-	LinkedFromTaskID  string        `json:"linkedFromTaskId,omitempty"`
-	Operation         Operation     `json:"operation"`
-	Workspace         WorkspaceSpec `json:"workspace"`
-	Instructions      string        `json:"instructions"`
-	Context           ContextSpec   `json:"context,omitempty"`
-	Model             string        `json:"model,omitempty"`
-	PolicyProfile     string        `json:"policyProfile"`
-	ValidationProfile string        `json:"validationProfile"`
-	Deliverables      []string      `json:"deliverables,omitempty"`
+	SchemaVersion     string          `json:"schemaVersion"`
+	RequestID         string          `json:"requestId"`
+	ContextID         string          `json:"contextId,omitempty"`
+	LinkedFromTaskID  string          `json:"linkedFromTaskId,omitempty"`
+	ResumeSessionID   string          `json:"resumeSessionId,omitempty"`
+	Operation         Operation       `json:"operation"`
+	Workspace         WorkspaceSpec   `json:"workspace"`
+	Instructions      string          `json:"instructions"`
+	Context           ContextSpec     `json:"context,omitempty"`
+	Model             string          `json:"model,omitempty"`
+	PolicyProfile     string          `json:"policyProfile"`
+	ValidationProfile string          `json:"validationProfile"`
+	RetentionPolicy   RetentionPolicy `json:"retentionPolicy,omitempty"`
+	MaxOutputBytes    int64           `json:"maxOutputBytes,omitempty"`
+	Deliverables      []string        `json:"deliverables,omitempty"`
 }
 
 // ApprovalQuestion binds a runtime permission prompt to an exact task, attempt, and sequence number.
@@ -192,6 +209,7 @@ type ResultManifest struct {
 	Error                string            `json:"error,omitempty"`
 	CancellationVerified bool              `json:"cancellationVerified,omitempty"`
 	SessionRestored      bool              `json:"sessionRestored,omitempty"`
+	SessionResetReason   string            `json:"sessionResetReason,omitempty"`
 	ChangePackage        *ChangePackage    `json:"changePackage,omitempty"`
 	ValidationReport     *ValidationReport `json:"validationReport,omitempty"`
 	CreatedAt            time.Time         `json:"createdAt"`
@@ -263,6 +281,15 @@ func ValidateRequest(req DelegationRequest) error {
 	}
 	if req.Model != "" && !safeIDRegex.MatchString(req.Model) {
 		return fmt.Errorf("invalid model identifier %q", req.Model)
+	}
+	if req.ResumeSessionID != "" && !safeIDRegex.MatchString(req.ResumeSessionID) {
+		return fmt.Errorf("invalid resumeSessionId %q", req.ResumeSessionID)
+	}
+	if !req.RetentionPolicy.IsValid() {
+		return fmt.Errorf("invalid retentionPolicy %q", req.RetentionPolicy)
+	}
+	if req.MaxOutputBytes < 0 {
+		return fmt.Errorf("maxOutputBytes must be non-negative, got %d", req.MaxOutputBytes)
 	}
 	return nil
 }

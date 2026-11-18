@@ -21,7 +21,9 @@ import (
 type ACPWorker interface {
 	Initialize(ctx context.Context) (*acp.InitializeResult, error)
 	NewSession(ctx context.Context, cwd string) (*acp.NewSessionResult, error)
+	ResumeSession(ctx context.Context, sessionID, cwd string) (*acp.NewSessionResult, error)
 	SetConfigOption(ctx context.Context, sessionID, configID, value string) error
+	SetMaxOutputBytes(limit int64)
 	Prompt(ctx context.Context, sessionID, text string, onUpdate acp.UpdateHandler, onPermission acp.PermissionHandler) (*acp.PromptResult, error)
 	Cancel(ctx context.Context, sessionID string) error
 	Close() error
@@ -47,10 +49,13 @@ type TaskEvent struct {
 
 // ExecOptions customizes a single execution call.
 type ExecOptions struct {
-	CleanupWorktree bool
-	DefaultModel    string
-	OnUpdate        acp.UpdateHandler
-	OnEscalation    acp.PermissionHandler
+	CleanupWorktree      bool
+	Retention            contracts.RetentionPolicy
+	MaxOutputBytes       int64
+	InteractiveApprovals bool
+	DefaultModel         string
+	OnUpdate             acp.UpdateHandler
+	OnEscalation         acp.PermissionHandler
 }
 
 // Config configures a Coordinator instance.
@@ -74,6 +79,9 @@ type Coordinator struct {
 
 	activeMu sync.Mutex
 	active   map[string]activeExecution // taskID -> cancel/session controls
+
+	approvalMu       sync.Mutex
+	pendingApprovals map[string]chan contracts.ApprovalAnswer // questionID -> answer channel
 
 	subMu       sync.RWMutex
 	subscribers map[string][]chan TaskEvent
@@ -106,9 +114,10 @@ func New(cfg Config) (*Coordinator, error) {
 		workspaces:    cfg.Workspaces,
 		workerFactory: factory,
 		a2aClient:     cfg.A2AClient,
-		defaultModel:  model,
-		active:        make(map[string]activeExecution),
-		subscribers:   make(map[string][]chan TaskEvent),
+		defaultModel:     model,
+		active:           make(map[string]activeExecution),
+		pendingApprovals: make(map[string]chan contracts.ApprovalAnswer),
+		subscribers:      make(map[string][]chan TaskEvent),
 	}, nil
 }
 
@@ -185,6 +194,45 @@ func (c *Coordinator) SubmitAsync(ctx context.Context, principalID string, req c
 // GetTask fetches task state authorized for principalID.
 func (c *Coordinator) GetTask(principalID, taskID string) (*store.TaskRecord, error) {
 	return c.store.GetTask(principalID, taskID)
+}
+
+// AnswerQuestion verifies principal ownership, enforces sequence-bound replay protection,
+// and delivers the answer to any waiting ACP permission escalation.
+func (c *Coordinator) AnswerQuestion(principalID string, ans contracts.ApprovalAnswer) (*store.TaskRecord, error) {
+	if _, err := c.store.GetTask(principalID, ans.TaskID); err != nil {
+		return nil, err
+	}
+	if err := c.store.AnswerQuestion(ans); err != nil {
+		return nil, err
+	}
+
+	c.approvalMu.Lock()
+	ch, waiting := c.pendingApprovals[ans.QuestionID]
+	if waiting {
+		delete(c.pendingApprovals, ans.QuestionID)
+	}
+	c.approvalMu.Unlock()
+	if waiting {
+		ch <- ans
+		close(ch)
+	}
+
+	c.publish(TaskEvent{
+		TaskID:    ans.TaskID,
+		Status:    contracts.StatusWorking,
+		Timestamp: time.Now().UTC(),
+	})
+	return c.store.GetTask(principalID, ans.TaskID)
+}
+
+// ReconcileUnknown explicitly resolves a StatusUnknown task owned by principalID.
+func (c *Coordinator) ReconcileUnknown(principalID, taskID string, status contracts.ExecutionStatus, note string) (*store.TaskRecord, error) {
+	return c.store.ReconcileUnknown(principalID, taskID, status, note)
+}
+
+// SetAcceptance records lead acceptance independently of worker execution and validation.
+func (c *Coordinator) SetAcceptance(principalID, taskID string, acc contracts.AcceptanceStatus) (*store.TaskRecord, error) {
+	return c.store.SetAcceptance(principalID, taskID, acc)
 }
 
 // CancelTask cancels an in-flight execution owned by principalID and verifies worker shutdown.
@@ -409,12 +457,19 @@ func (c *Coordinator) runLocalACP(ctx context.Context, rec *store.TaskRecord, id
 		c.publish(TaskEvent{TaskID: rec.TaskID, Status: contracts.StatusFailed, Manifest: &m, Timestamp: time.Now().UTC()})
 		return &m
 	}
-	defer func() { _ = alloc.Release(opts.CleanupWorktree) }()
+
+	retention := rec.Request.RetentionPolicy
+	if retention == "" {
+		retention = opts.Retention
+	}
+	cleanupOnExit := opts.CleanupWorktree
+	defer func() { _ = alloc.Release(cleanupOnExit) }()
 
 	identity.BaseCommit = alloc.BaseCommit
 
 	worker, err := c.workerFactory(ctx, alloc.WorktreePath)
 	if err != nil {
+		cleanupOnExit = shouldCleanupWorktree(retention, opts.CleanupWorktree, contracts.StatusFailed, contracts.ValidationNotRun)
 		m := contracts.ResultManifest{
 			SchemaVersion:    contracts.ResultSchemaVersion,
 			Identity:         identity,
@@ -432,14 +487,40 @@ func (c *Coordinator) runLocalACP(ctx context.Context, rec *store.TaskRecord, id
 	c.setActiveWorker(rec.TaskID, worker, "")
 	defer func() { _ = worker.Close() }()
 
-	initRes, err := worker.Initialize(ctx)
-	if err != nil {
-		return c.finalizeWorkerError(rec, identity, "", "", err, false)
+	maxOut := rec.Request.MaxOutputBytes
+	if maxOut <= 0 {
+		maxOut = opts.MaxOutputBytes
+	}
+	if maxOut > 0 {
+		worker.SetMaxOutputBytes(maxOut)
 	}
 
-	sessRes, err := worker.NewSession(ctx, alloc.WorktreePath)
+	initRes, err := worker.Initialize(ctx)
 	if err != nil {
-		return c.finalizeWorkerError(rec, identity, initRes.AgentInfo.Version, "", err, false)
+		cleanupOnExit = shouldCleanupWorktree(retention, opts.CleanupWorktree, contracts.StatusFailed, contracts.ValidationNotRun)
+		return c.finalizeWorkerError(rec, identity, "", "", err, false, false, "", "", nil)
+	}
+
+	var (
+		sessRes            *acp.NewSessionResult
+		sessionRestored    bool
+		sessionResetReason string
+	)
+	if rec.Request.ResumeSessionID != "" {
+		resumed, rErr := worker.ResumeSession(ctx, rec.Request.ResumeSessionID, alloc.WorktreePath)
+		if rErr == nil {
+			sessRes = resumed
+			sessionRestored = true
+		} else {
+			sessionResetReason = fmt.Sprintf("failed to restore session %s: %v", rec.Request.ResumeSessionID, rErr)
+		}
+	}
+	if sessRes == nil {
+		sessRes, err = worker.NewSession(ctx, alloc.WorktreePath)
+		if err != nil {
+			cleanupOnExit = shouldCleanupWorktree(retention, opts.CleanupWorktree, contracts.StatusFailed, contracts.ValidationNotRun)
+			return c.finalizeWorkerError(rec, identity, initRes.AgentInfo.Version, "", err, false, sessionRestored, sessionResetReason, "", nil)
+		}
 	}
 	identity.AGYSessionID = sessRes.SessionID
 	c.setActiveWorker(rec.TaskID, worker, sessRes.SessionID)
@@ -456,12 +537,92 @@ func (c *Coordinator) runLocalACP(ctx context.Context, rec *store.TaskRecord, id
 	}
 
 	if err := c.store.MarkWorking(rec.TaskID, rec.CurrentAttemptID, sessRes.SessionID); err != nil {
-		return c.finalizeWorkerError(rec, identity, initRes.AgentInfo.Version, model, err, false)
+		cleanupOnExit = shouldCleanupWorktree(retention, opts.CleanupWorktree, contracts.StatusFailed, contracts.ValidationNotRun)
+		return c.finalizeWorkerError(rec, identity, initRes.AgentInfo.Version, model, err, false, sessionRestored, sessionResetReason, "", nil)
 	}
 	c.publish(TaskEvent{TaskID: rec.TaskID, Status: contracts.StatusWorking, Timestamp: time.Now().UTC()})
 
 	promptText := buildBoundedPrompt(rec.Request, alloc.BaseCommit)
-	mediator := acp.NewPolicyMediator(rec.Request.PolicyProfile, func(pReq acp.PermissionRequest) acp.PermissionOutcome {
+	mediator := c.buildEscalationMediator(ctx, rec, opts)
+
+	promptRes, err := worker.Prompt(ctx, sessRes.SessionID, promptText, func(upd acp.SessionUpdate) {
+		if upd.Update.SessionUpdate == "agent_message_chunk" && upd.Update.Content != nil {
+			c.publish(TaskEvent{TaskID: rec.TaskID, Status: contracts.StatusWorking, Chunk: upd.Update.Content.Text, Timestamp: time.Now().UTC()})
+		}
+		if opts.OnUpdate != nil {
+			opts.OnUpdate(upd)
+		}
+	}, mediator)
+
+	if err != nil {
+		cancelled := errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+		if cancelled {
+			cancelCtx, cfn := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = worker.Cancel(cancelCtx, sessRes.SessionID)
+			cfn()
+		}
+		partialText := ""
+		if promptRes != nil {
+			partialText = strings.TrimSpace(promptRes.Text)
+		}
+		partialPkg := collectChangesBestEffort(context.Background(), alloc.WorktreePath, alloc.BaseCommit, false)
+		errStatus := classifyErrorStatus(err, cancelled)
+		cleanupOnExit = shouldCleanupWorktree(retention, opts.CleanupWorktree, errStatus, contracts.ValidationNotRun)
+		return c.finalizeWorkerError(rec, identity, initRes.AgentInfo.Version, model, err, cancelled, sessionRestored, sessionResetReason, partialText, partialPkg)
+	}
+
+	chgPkg := collectChangesBestEffort(ctx, alloc.WorktreePath, alloc.BaseCommit, rec.Request.Operation == contracts.OpImplement)
+
+	valRep, valStatus, valErr := artifacts.RunValidationProfile(ctx, alloc.WorktreePath, rec.Request.ValidationProfile)
+	if valErr != nil {
+		valStatus = contracts.ValidationFailed
+	}
+
+	if rec.Request.Operation == contracts.OpImplement && chgPkg != nil && strings.TrimSpace(chgPkg.Patch) != "" {
+		if applyErr := artifacts.VerifyPatchApplies(ctx, alloc.RepoPath, alloc.BaseCommit, chgPkg.Patch); applyErr != nil {
+			valStatus = contracts.ValidationFailed
+			if valRep == nil {
+				valRep = &contracts.ValidationReport{Profile: rec.Request.ValidationProfile}
+			}
+			valRep.Checks = append(valRep.Checks, contracts.CheckResult{
+				Name:     "patch-applies-to-base",
+				Command:  "git apply --check --binary",
+				Passed:   false,
+				ExitCode: 1,
+				Output:   applyErr.Error(),
+			})
+		}
+	}
+
+	cleanupOnExit = shouldCleanupWorktree(retention, opts.CleanupWorktree, contracts.StatusCompleted, valStatus)
+
+	summary := strings.TrimSpace(promptRes.Text)
+	if summary == "" {
+		summary = fmt.Sprintf("ACP turn ended with stopReason=%s", promptRes.StopReason)
+	}
+
+	m := contracts.ResultManifest{
+		SchemaVersion:      contracts.ResultSchemaVersion,
+		Identity:           identity,
+		ExecutionStatus:    contracts.StatusCompleted,
+		ValidationStatus:   valStatus,
+		AcceptanceStatus:   contracts.AcceptancePending,
+		RuntimeVersion:     initRes.AgentInfo.Version,
+		Model:              model,
+		Summary:            summary,
+		SessionRestored:    sessionRestored,
+		SessionResetReason: sessionResetReason,
+		ChangePackage:      chgPkg,
+		ValidationReport:   valRep,
+		CreatedAt:          time.Now().UTC(),
+	}
+	_ = c.store.CompleteAttempt(rec.TaskID, rec.CurrentAttemptID, m)
+	c.publish(TaskEvent{TaskID: rec.TaskID, Status: contracts.StatusCompleted, Manifest: &m, Timestamp: time.Now().UTC()})
+	return &m
+}
+
+func (c *Coordinator) buildEscalationMediator(ctx context.Context, rec *store.TaskRecord, opts ExecOptions) acp.PermissionHandler {
+	return acp.NewPolicyMediator(rec.Request.PolicyProfile, func(pReq acp.PermissionRequest) acp.PermissionOutcome {
 		var optIDs []string
 		for _, o := range pReq.Options {
 			optIDs = append(optIDs, o.OptionID)
@@ -484,71 +645,42 @@ func (c *Coordinator) runLocalACP(ctx context.Context, rec *store.TaskRecord, id
 			}
 			return out
 		}
+		if opts.InteractiveApprovals && qErr == nil {
+			ch := make(chan contracts.ApprovalAnswer, 1)
+			c.approvalMu.Lock()
+			c.pendingApprovals[q.QuestionID] = ch
+			c.approvalMu.Unlock()
+
+			select {
+			case ans, ok := <-ch:
+				if ok {
+					return acp.PermissionOutcome{Outcome: "selected", OptionID: ans.OptionID}
+				}
+			case <-ctx.Done():
+				c.approvalMu.Lock()
+				delete(c.pendingApprovals, q.QuestionID)
+				c.approvalMu.Unlock()
+			}
+		}
 		return acp.PermissionOutcome{Outcome: "cancelled"}
 	})
-
-	promptRes, err := worker.Prompt(ctx, sessRes.SessionID, promptText, func(upd acp.SessionUpdate) {
-		if upd.Update.SessionUpdate == "agent_message_chunk" && upd.Update.Content != nil {
-			c.publish(TaskEvent{TaskID: rec.TaskID, Status: contracts.StatusWorking, Chunk: upd.Update.Content.Text, Timestamp: time.Now().UTC()})
-		}
-		if opts.OnUpdate != nil {
-			opts.OnUpdate(upd)
-		}
-	}, mediator)
-
-	if err != nil {
-		cancelled := errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
-		if cancelled {
-			cancelCtx, cfn := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = worker.Cancel(cancelCtx, sessRes.SessionID)
-			cfn()
-		}
-		return c.finalizeWorkerError(rec, identity, initRes.AgentInfo.Version, model, err, cancelled)
-	}
-
-	var chgPkg *contracts.ChangePackage
-	if pkg, pkgErr := artifacts.CollectChangePackage(ctx, alloc.WorktreePath, alloc.BaseCommit); pkgErr == nil {
-		if len(pkg.Files) > 0 || rec.Request.Operation == contracts.OpImplement {
-			chgPkg = pkg
-		}
-	}
-
-	valRep, valStatus, valErr := artifacts.RunValidationProfile(ctx, alloc.WorktreePath, rec.Request.ValidationProfile)
-	if valErr != nil {
-		valStatus = contracts.ValidationFailed
-	}
-
-	summary := strings.TrimSpace(promptRes.Text)
-	if summary == "" {
-		summary = fmt.Sprintf("ACP turn ended with stopReason=%s", promptRes.StopReason)
-	}
-
-	m := contracts.ResultManifest{
-		SchemaVersion:    contracts.ResultSchemaVersion,
-		Identity:         identity,
-		ExecutionStatus:  contracts.StatusCompleted,
-		ValidationStatus: valStatus,
-		AcceptanceStatus: contracts.AcceptancePending,
-		RuntimeVersion:   initRes.AgentInfo.Version,
-		Model:            model,
-		Summary:          summary,
-		ChangePackage:    chgPkg,
-		ValidationReport: valRep,
-		CreatedAt:        time.Now().UTC(),
-	}
-	_ = c.store.CompleteAttempt(rec.TaskID, rec.CurrentAttemptID, m)
-	c.publish(TaskEvent{TaskID: rec.TaskID, Status: contracts.StatusCompleted, Manifest: &m, Timestamp: time.Now().UTC()})
-	return &m
 }
 
-func (c *Coordinator) finalizeWorkerError(rec *store.TaskRecord, identity contracts.IdentityRecord, runtimeVer, model string, err error, cancelled bool) *contracts.ResultManifest {
-	status := contracts.StatusFailed
-	switch {
-	case cancelled:
-		status = contracts.StatusCancelled
-	case errors.Is(err, acp.ErrTransportLost):
-		// Per Common Execution Contract: transport loss yields unknown until reconciled, never success.
-		status = contracts.StatusUnknown
+func (c *Coordinator) finalizeWorkerError(
+	rec *store.TaskRecord,
+	identity contracts.IdentityRecord,
+	runtimeVer, model string,
+	err error,
+	cancelled bool,
+	sessionRestored bool,
+	sessionResetReason string,
+	partialText string,
+	partialPkg *contracts.ChangePackage,
+) *contracts.ResultManifest {
+	status := classifyErrorStatus(err, cancelled)
+	summary := fmt.Sprintf("execution terminated with %s: %v", status, err)
+	if partialText != "" {
+		summary = fmt.Sprintf("%s\n\n[partial output]:\n%s", summary, partialText)
 	}
 
 	m := contracts.ResultManifest{
@@ -559,14 +691,56 @@ func (c *Coordinator) finalizeWorkerError(rec *store.TaskRecord, identity contra
 		AcceptanceStatus:     contracts.AcceptancePending,
 		RuntimeVersion:       runtimeVer,
 		Model:                model,
-		Summary:              fmt.Sprintf("execution terminated with %s: %v", status, err),
+		Summary:              summary,
 		Error:                err.Error(),
 		CancellationVerified: cancelled,
+		SessionRestored:      sessionRestored,
+		SessionResetReason:   sessionResetReason,
+		ChangePackage:        partialPkg,
 		CreatedAt:            time.Now().UTC(),
 	}
 	_ = c.store.CompleteAttempt(rec.TaskID, rec.CurrentAttemptID, m)
 	c.publish(TaskEvent{TaskID: rec.TaskID, Status: status, Manifest: &m, Timestamp: time.Now().UTC()})
 	return &m
+}
+
+func classifyErrorStatus(err error, cancelled bool) contracts.ExecutionStatus {
+	switch {
+	case cancelled:
+		return contracts.StatusCancelled
+	case errors.Is(err, acp.ErrTransportLost):
+		// Per Common Execution Contract: transport loss yields unknown until reconciled, never success.
+		return contracts.StatusUnknown
+	default:
+		return contracts.StatusFailed
+	}
+}
+
+func collectChangesBestEffort(ctx context.Context, worktreePath, baseCommit string, includeEmpty bool) *contracts.ChangePackage {
+	pkg, err := artifacts.CollectChangePackage(ctx, worktreePath, baseCommit)
+	if err != nil {
+		return nil
+	}
+	if len(pkg.Files) > 0 || includeEmpty {
+		return pkg
+	}
+	return nil
+}
+
+func shouldCleanupWorktree(retention contracts.RetentionPolicy, defaultCleanup bool, execStatus contracts.ExecutionStatus, valStatus contracts.ValidationStatus) bool {
+	switch retention {
+	case contracts.RetentionKeepUntilAccepted:
+		return false
+	case contracts.RetentionKeepOnFailure:
+		if execStatus != contracts.StatusCompleted || valStatus == contracts.ValidationFailed {
+			return false
+		}
+		return true
+	case contracts.RetentionAlwaysClean:
+		return true
+	default:
+		return defaultCleanup
+	}
 }
 
 func buildBoundedPrompt(req contracts.DelegationRequest, baseCommit string) string {

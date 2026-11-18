@@ -19,6 +19,7 @@ import (
 	"github.com/FaCoOm/A2A-Agnostic-Harness/contracts"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/a2a"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/acp"
+	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/artifacts"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/coordinator"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/store"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/workspace"
@@ -38,6 +39,10 @@ func main() {
 		err = runDelegate(os.Args[2:])
 	case "serve-a2a":
 		err = runServeA2A(os.Args[2:])
+	case "reconcile":
+		err = runReconcile(os.Args[2:])
+	case "apply-patch":
+		err = runApplyPatch(os.Args[2:])
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -55,9 +60,11 @@ func printUsage() {
 	fmt.Print(`agy-harness — Dual-route (Direct ACP / AGY-backed A2A 1.0) worker delegation harness
 
 Usage:
-  agy-harness qualify   [--cwd PATH] [--binary agy] [--timeout 15s]
-  agy-harness delegate  [--route acp|a2a] [--workspace-id ID] [--repo PATH] [--instructions TEXT]
-  agy-harness serve-a2a [--addr 127.0.0.1:8080] [--workspace-id ID] [--repo PATH] [--token SECRET]
+  agy-harness qualify     [--cwd PATH] [--binary agy] [--timeout 15s]
+  agy-harness delegate    [--route acp|a2a] [--workspace-id ID] [--repo PATH] [--instructions TEXT]
+  agy-harness serve-a2a   [--addr 127.0.0.1:8080] [--workspace-id ID] [--repo PATH] [--token SECRET]
+  agy-harness reconcile   --task-id ID --status cancelled|failed [--note TEXT] [--state-file PATH]
+  agy-harness apply-patch --task-id ID [--target-dir .] [--dry-run] [--accept] [--state-file PATH]
 `)
 }
 
@@ -261,4 +268,79 @@ func buildCoordinator(wsID, repoPath, stateFile, a2aURL, token string, includeCu
 		IncludeCustomizations: includeCust,
 	})
 	return coord, mgr, err
+}
+
+func runReconcile(args []string) error {
+	fs := flag.NewFlagSet("reconcile", flag.ContinueOnError)
+	taskID := fs.String("task-id", "", "Task ID in 'unknown' state")
+	statusStr := fs.String("status", "cancelled", "Terminal reconciliation status: cancelled | failed")
+	note := fs.String("note", "", "Reconciliation note")
+	stateFile := fs.String("state-file", ".harness-state/state.json", "State persistence file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *taskID == "" {
+		return errors.New("--task-id is required")
+	}
+
+	st, err := store.New(*stateFile)
+	if err != nil {
+		return err
+	}
+	rec, err := st.ReconcileUnknown("", *taskID, contracts.ExecutionStatus(*statusStr), *note)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(rec)
+}
+
+func runApplyPatch(args []string) error {
+	fs := flag.NewFlagSet("apply-patch", flag.ContinueOnError)
+	taskID := fs.String("task-id", "", "Task ID carrying a ChangePackage")
+	targetDir := fs.String("target-dir", ".", "Target repository checkout to patch")
+	dryRun := fs.Bool("dry-run", false, "Verify patch applies to baseCommit without modifying target-dir")
+	accept := fs.Bool("accept", false, "Mark task acceptanceStatus=accepted after successful apply")
+	stateFile := fs.String("state-file", ".harness-state/state.json", "State persistence file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *taskID == "" {
+		return errors.New("--task-id is required")
+	}
+
+	st, err := store.New(*stateFile)
+	if err != nil {
+		return err
+	}
+	rec, err := st.GetTask("", *taskID)
+	if err != nil {
+		return err
+	}
+	if rec.Manifest == nil || rec.Manifest.ChangePackage == nil || strings.TrimSpace(rec.Manifest.ChangePackage.Patch) == "" {
+		return fmt.Errorf("task %s has no non-empty ChangePackage patch", *taskID)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if *dryRun {
+		if err := artifacts.VerifyPatchApplies(ctx, *targetDir, rec.Manifest.ChangePackage.BaseCommit, rec.Manifest.ChangePackage.Patch); err != nil {
+			return err
+		}
+		fmt.Printf("dry-run OK: patch for task %s applies cleanly to %s\n", *taskID, rec.Manifest.ChangePackage.BaseCommit)
+		return nil
+	}
+
+	if err := artifacts.ApplyPatch(ctx, *targetDir, rec.Manifest.ChangePackage.Patch); err != nil {
+		return err
+	}
+	if *accept {
+		if _, err := st.SetAcceptance("", *taskID, contracts.AcceptanceAccepted); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("applied patch for task %s to %s (accepted=%v)\n", *taskID, *targetDir, *accept)
+	return nil
 }

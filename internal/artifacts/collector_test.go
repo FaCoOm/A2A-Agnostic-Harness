@@ -125,3 +125,55 @@ func TestRunValidationProfile(t *testing.T) {
 		t.Fatalf("expected error for unknown profile")
 	}
 }
+
+func TestVerifyPatchAppliesAndApplyPatch(t *testing.T) {
+	t.Parallel()
+
+	repo, base := setupGitFixture(t)
+	ctx := context.Background()
+
+	// Create a patch in a temporary clone/worktree
+	wt := filepath.Join(t.TempDir(), "wt")
+	if out, err := exec.Command("git", "-C", repo, "worktree", "add", "--detach", wt, base).CombinedOutput(); err != nil {
+		t.Fatalf("worktree add failed: %v (%s)", err, string(out))
+	}
+	defer func() {
+		_ = exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt).Run()
+	}()
+
+	if err := os.WriteFile(filepath.Join(wt, "new_feature.txt"), []byte("hello patch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "keep.txt"), []byte("line1\npatched\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pkg, err := CollectChangePackage(ctx, wt, base)
+	if err != nil {
+		t.Fatalf("CollectChangePackage failed: %v", err)
+	}
+
+	// Verify patch applies cleanly to base commit
+	if err := VerifyPatchApplies(ctx, repo, base, pkg.Patch); err != nil {
+		t.Fatalf("VerifyPatchApplies failed: %v", err)
+	}
+
+	// Corrupt patch must fail verification
+	if err := VerifyPatchApplies(ctx, repo, base, "diff --git a/nonexistent.txt b/nonexistent.txt\n--- a/nonexistent.txt\n+++ b/nonexistent.txt\n@@ -1 +1 @@\n-old\n+new\n"); err == nil {
+		t.Fatalf("expected corrupt patch verification to fail")
+	}
+
+	// ApplyPatch onto clean base repo applies changes
+	if err := ApplyPatch(ctx, repo, pkg.Patch); err != nil {
+		t.Fatalf("ApplyPatch failed: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(repo, "new_feature.txt"))
+	if err != nil || strings.ReplaceAll(string(data), "\r\n", "\n") != "hello patch\n" {
+		t.Fatalf("expected new_feature.txt applied, got %q (err=%v)", string(data), err)
+	}
+
+	// Empty patch is no-op
+	if err := VerifyPatchApplies(ctx, repo, base, ""); err != nil {
+		t.Fatalf("expected empty patch check to succeed, got %v", err)
+	}
+}

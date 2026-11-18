@@ -26,6 +26,12 @@ go run ./cmd/agy-harness qualify --cwd ./docs
 
 # Run a read-only Direct ACP delegation (pass --include-customizations to opt into .agents/)
 go run ./cmd/agy-harness delegate --route acp --workspace-id harness --repo . --instructions "Summarize docs/compatibility.md"
+
+# Verify and apply a generated ChangePackage patch from a completed task
+go run ./cmd/agy-harness apply-patch --task-id <task-id> --target-dir . --dry-run
+
+# Reconcile an interrupted task stuck in 'unknown' state
+go run ./cmd/agy-harness reconcile --task-id <task-id> --status cancelled --note "verified stopped"
 ```
 
 ## Documentation

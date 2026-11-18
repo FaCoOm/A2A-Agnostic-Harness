@@ -223,10 +223,11 @@ func (s *Store) AdmitRequest(principalID string, req contracts.DelegationRequest
 }
 
 // GetTask returns a copy of the task record if principalID owns it.
+// Matches either local TaskID or manifest.Identity.A2ATaskID.
 func (s *Store) GetTask(principalID, taskID string) (*TaskRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rec, ok := s.tasks[taskID]
+	rec, ok := s.findTaskLocked(taskID)
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -234,6 +235,18 @@ func (s *Store) GetTask(principalID, taskID string) (*TaskRecord, error) {
 		return nil, ErrUnauthorized
 	}
 	return cloneTaskRecord(rec), nil
+}
+
+func (s *Store) findTaskLocked(taskID string) (*TaskRecord, bool) {
+	if rec, ok := s.tasks[taskID]; ok {
+		return rec, true
+	}
+	for _, rec := range s.tasks {
+		if rec.Manifest != nil && rec.Manifest.Identity.A2ATaskID == taskID {
+			return rec, true
+		}
+	}
+	return nil, false
 }
 
 // MarkWorking transitions a non-terminal active attempt to working and records the AGY session ID.
@@ -418,7 +431,7 @@ func (s *Store) AnswerQuestion(ans contracts.ApprovalAnswer) error {
 // SetAcceptance lets the lead harness record acceptance independently of execution/validation.
 func (s *Store) SetAcceptance(principalID, taskID string, acc contracts.AcceptanceStatus) (*TaskRecord, error) {
 	s.mu.Lock()
-	rec, ok := s.tasks[taskID]
+	rec, ok := s.findTaskLocked(taskID)
 	if !ok {
 		s.mu.Unlock()
 		return nil, ErrNotFound

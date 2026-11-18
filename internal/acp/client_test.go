@@ -291,3 +291,74 @@ func TestACPBoundedReaderAndCancelContext(t *testing.T) {
 		t.Fatalf("expected DeadlineExceeded, got %v", err)
 	}
 }
+
+func TestACPResumeSessionOutputLimitAndProcessClose(t *testing.T) {
+	t.Parallel()
+
+	var sawCancel bool
+	c := startMockACPServer(t, func(line string, write func(any)) {
+		var req map[string]any
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			return
+		}
+		method, _ := req["method"].(string)
+		switch method {
+		case "session/resume":
+			// Return -32601 to test session/load fallback
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req["id"],
+				"error":   map[string]any{"code": -32601, "message": "method not found"},
+			})
+		case "session/load":
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req["id"],
+				"result":  map[string]any{"sessionId": "loaded-sess-1"},
+			})
+		case "session/prompt":
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": "loaded-sess-1",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "12345678901234567890"},
+					},
+				},
+			})
+		case "session/cancel":
+			sawCancel = true
+		}
+	})
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	resumed, err := c.ResumeSession(ctx, "loaded-sess-1", ".")
+	if err != nil || resumed.SessionID != "loaded-sess-1" {
+		t.Fatalf("ResumeSession fallback failed: %+v err=%v", resumed, err)
+	}
+
+	c.SetMaxOutputBytes(10)
+	promptRes, err := c.Prompt(ctx, "loaded-sess-1", "stream lots", nil, nil)
+	if !errors.Is(err, ErrOutputLimitExceeded) {
+		t.Fatalf("expected ErrOutputLimitExceeded, got %v", err)
+	}
+	if len(promptRes.Text) != 10 {
+		t.Fatalf("expected bounded 10 bytes, got %d (%q)", len(promptRes.Text), promptRes.Text)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if !sawCancel {
+		t.Fatalf("expected session/cancel after output limit exceeded")
+	}
+
+	// Verify real process spawn + Close() cleanup with benign git command
+	procClient, err := NewProcessClient(context.Background(), "git", []string{"--version"}, "")
+	if err != nil {
+		t.Fatalf("NewProcessClient git --version failed: %v", err)
+	}
+	_ = procClient.Close()
+}

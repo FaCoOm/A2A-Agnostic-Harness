@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,9 +36,13 @@ func (w *stubACPWorker) Initialize(ctx context.Context) (*acp.InitializeResult, 
 func (w *stubACPWorker) NewSession(ctx context.Context, cwd string) (*acp.NewSessionResult, error) {
 	return &acp.NewSessionResult{SessionID: "stub-sess-1"}, nil
 }
+func (w *stubACPWorker) ResumeSession(ctx context.Context, sessionID, cwd string) (*acp.NewSessionResult, error) {
+	return &acp.NewSessionResult{SessionID: sessionID}, nil
+}
 func (w *stubACPWorker) SetConfigOption(ctx context.Context, sessionID, configID, value string) error {
 	return nil
 }
+func (w *stubACPWorker) SetMaxOutputBytes(limit int64) {}
 func (w *stubACPWorker) Prompt(ctx context.Context, sessionID, text string, onUpdate acp.UpdateHandler, onPermission acp.PermissionHandler) (*acp.PromptResult, error) {
 	if w.delay > 0 {
 		select {
@@ -303,4 +309,160 @@ func TestA2AServerValidationAndErrorBranches(t *testing.T) {
 	checkStatus(http.MethodPost, "/a2a/stream", h, "", http.StatusMethodNotAllowed)
 	checkStatus(http.MethodGet, "/a2a/stream", h, "", http.StatusBadRequest)
 	checkStatus(http.MethodGet, "/a2a/stream?taskId=missing", h, "", http.StatusNotFound)
+}
+
+func TestA2AInteractiveApprovalReplayAndRouteParity(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	runGit := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init")
+	runGit("config", "core.autocrlf", "false")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("hi\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	sha := runGit("rev-parse", "HEAD")
+
+	st, _ := store.New("")
+	reg := workspace.NewRegistry()
+	_ = reg.Register("repo", repo)
+	mgr, _ := workspace.NewManager(reg, filepath.Join(t.TempDir(), "wt"))
+
+	type promptFn func(ctx context.Context, sessionID, text string, onUpdate acp.UpdateHandler, onPermission acp.PermissionHandler) (*acp.PromptResult, error)
+	var customPrompt promptFn = func(ctx context.Context, sessionID, text string, onUpdate acp.UpdateHandler, onPermission acp.PermissionHandler) (*acp.PromptResult, error) {
+		pReq := acp.PermissionRequest{
+			SessionID: sessionID,
+			Options: []acp.PermissionOption{
+				{OptionID: "allow_once", Kind: "allow_once"},
+				{OptionID: "reject_once", Kind: "reject_once"},
+			},
+		}
+		pReq.ToolCall.Kind = "terminal"
+		pReq.ToolCall.Title = "Run validation command"
+		out := onPermission(pReq)
+		if out.OptionID != "allow_once" {
+			return nil, errors.New("expected allow_once")
+		}
+		return &acp.PromptResult{StopReason: "end_turn", Text: "Parity OK"}, nil
+	}
+
+	coord, _ := coordinator.New(coordinator.Config{
+		Store:      st,
+		Workspaces: mgr,
+		WorkerFactory: func(ctx context.Context, workDir string) (coordinator.ACPWorker, error) {
+			return &customWorker{prompt: customPrompt}, nil
+		},
+	})
+	srv, _ := NewServer(ServerConfig{
+		Coordinator:        coord,
+		Tokens:             map[string]string{"tok-alice": "alice"},
+		DefaultWorkspaceID: "repo",
+		CleanupWorktrees:   true,
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "tok-alice", ts.Client())
+
+	// 1. Submit non-blocking task that escalates to input-required
+	reqA2A := contracts.DelegationRequest{
+		SchemaVersion:     contracts.RequestSchemaVersion,
+		RequestID:         "req-parity-a2a",
+		ContextID:         "ctx-parity-a2a",
+		Operation:         contracts.OpImplement,
+		Workspace:         contracts.WorkspaceSpec{ID: "repo", BaseCommit: sha},
+		Instructions:      "Do work needing approval",
+		PolicyProfile:     "workspace-patch",
+		ValidationProfile: "none",
+	}
+	task, err := client.SendMessage(context.Background(), reqA2A, false)
+	if err != nil {
+		t.Fatalf("non-blocking SendMessage failed: %v", err)
+	}
+
+	// Poll GetTask until input-required question artifact appears
+	var q contracts.ApprovalQuestion
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, gErr := client.GetTask(context.Background(), task.ID)
+		if gErr == nil && cur.Status.State == string(contracts.StatusInputRequired) && len(cur.Artifacts) > 0 {
+			if uErr := json.Unmarshal(cur.Artifacts[0].Parts[0].Data, &q); uErr == nil && q.QuestionID != "" {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if q.QuestionID == "" {
+		t.Fatalf("did not observe pending approval-question artifact via GetTask")
+	}
+
+	// 2. Answer question via A2A AnswerQuestion
+	ans := contracts.ApprovalAnswer{
+		TaskID:     task.ID,
+		AttemptID:  q.AttemptID,
+		QuestionID: q.QuestionID,
+		Sequence:   q.Sequence,
+		OptionID:   "allow_once",
+		Approved:   true,
+	}
+	if _, err := client.AnswerQuestion(context.Background(), ans); err != nil {
+		t.Fatalf("AnswerQuestion failed: %v", err)
+	}
+
+	// Replaying the same answer via A2A must fail
+	if _, err := client.AnswerQuestion(context.Background(), ans); err == nil {
+		t.Fatalf("expected replay AnswerQuestion to fail")
+	}
+
+	// Poll until completed and verify ResultManifest parity with direct ACP
+	var a2aManifest *contracts.ResultManifest
+	for time.Now().Before(deadline) {
+		cur, gErr := client.GetTask(context.Background(), task.ID)
+		if gErr == nil && cur.Status.State == string(contracts.StatusCompleted) {
+			a2aManifest, _ = ExtractManifest(cur)
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if a2aManifest == nil || a2aManifest.ExecutionStatus != contracts.StatusCompleted || a2aManifest.Summary != "Parity OK" {
+		t.Fatalf("expected completed A2A manifest with Parity OK, got %+v", a2aManifest)
+	}
+
+	// Direct ACP comparison on same instructions
+	acpManifest, _, err := coord.Execute(context.Background(), "alice", contracts.DelegationRequest{
+		SchemaVersion:     contracts.RequestSchemaVersion,
+		RequestID:         "req-parity-acp",
+		ContextID:         "ctx-parity-acp",
+		Operation:         contracts.OpImplement,
+		Workspace:         contracts.WorkspaceSpec{ID: "repo", BaseCommit: sha},
+		Instructions:      "Do work needing approval",
+		PolicyProfile:     "workspace-patch",
+		ValidationProfile: "none",
+	}, contracts.RouteACP, coordinator.ExecOptions{
+		CleanupWorktree: true,
+		OnEscalation: func(r acp.PermissionRequest) acp.PermissionOutcome {
+			return acp.PermissionOutcome{Outcome: "selected", OptionID: "allow_once"}
+		},
+	})
+	if err != nil || acpManifest.ExecutionStatus != a2aManifest.ExecutionStatus || acpManifest.Summary != a2aManifest.Summary {
+		t.Fatalf("expected route parity between ACP and A2A: acp=%+v a2a=%+v err=%v", acpManifest, a2aManifest, err)
+	}
+}
+
+type customWorker struct {
+	stubACPWorker
+	prompt func(ctx context.Context, sessionID, text string, onUpdate acp.UpdateHandler, onPermission acp.PermissionHandler) (*acp.PromptResult, error)
+}
+
+func (w *customWorker) Prompt(ctx context.Context, sessionID, text string, onUpdate acp.UpdateHandler, onPermission acp.PermissionHandler) (*acp.PromptResult, error) {
+	return w.prompt(ctx, sessionID, text, onUpdate, onPermission)
 }

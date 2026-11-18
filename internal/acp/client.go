@@ -25,11 +25,14 @@ const (
 	// DefaultMaxLineBytes supports large available_commands_update NDJSON lines (>130KB)
 	// without hitting Go's default 64KB bufio.Scanner token limit.
 	DefaultMaxLineBytes = 16 * 1024 * 1024
+	// DefaultMaxOutputBytes bounds streamed prompt text accumulation per turn (2 MiB).
+	DefaultMaxOutputBytes = 2 * 1024 * 1024
 )
 
 var (
-	ErrTransportLost = errors.New("acp transport closed unexpectedly")
-	ErrLineTooLarge  = errors.New("acp message exceeds maximum line size")
+	ErrTransportLost       = errors.New("acp transport closed unexpectedly")
+	ErrLineTooLarge        = errors.New("acp message exceeds maximum line size")
+	ErrOutputLimitExceeded = errors.New("acp prompt output exceeded configured maximum bytes")
 )
 
 // ClientCapabilities declares client capabilities during ACP initialize.
@@ -191,8 +194,9 @@ type Client struct {
 	closer io.Closer
 	cmd    *exec.Cmd
 
-	maxLineBytes int
-	nextID       atomic.Int64
+	maxLineBytes   int
+	maxOutputBytes atomic.Int64
+	nextID         atomic.Int64
 
 	writeMu sync.Mutex
 
@@ -249,7 +253,7 @@ func NewStreamClient(stdin io.WriteCloser, stdout io.ReadCloser, closer io.Close
 }
 
 func newBaseClient(stdin io.WriteCloser, stdout io.ReadCloser, closer io.Closer, cmd *exec.Cmd) *Client {
-	return &Client{
+	c := &Client{
 		stdin:        stdin,
 		stdout:       stdout,
 		closer:       closer,
@@ -258,6 +262,13 @@ func newBaseClient(stdin io.WriteCloser, stdout io.ReadCloser, closer io.Closer,
 		pending:      make(map[string]chan rpcEnvelope),
 		doneCh:       make(chan struct{}),
 	}
+	c.maxOutputBytes.Store(DefaultMaxOutputBytes)
+	return c
+}
+
+// SetMaxOutputBytes overrides the per-turn output byte limit (<= 0 disables limit).
+func (c *Client) SetMaxOutputBytes(limit int64) {
+	c.maxOutputBytes.Store(limit)
 }
 
 func (c *Client) readLoop() {
@@ -504,6 +515,34 @@ func (c *Client) NewSession(ctx context.Context, cwd string) (*NewSessionResult,
 	return &res, nil
 }
 
+// ResumeSession attempts to restore an existing ACP session via session/resume
+// (falling back to session/load if session/resume is unsupported).
+func (c *Client) ResumeSession(ctx context.Context, sessionID, cwd string) (*NewSessionResult, error) {
+	if sessionID == "" {
+		return nil, errors.New("sessionID is required")
+	}
+	params := map[string]any{
+		"sessionId":  sessionID,
+		"cwd":        cwd,
+		"mcpServers": []any{},
+	}
+	var res NewSessionResult
+	err := c.call(ctx, "session/resume", params, &res)
+	if err != nil {
+		var rpcErr *rpcError
+		if errors.As(err, &rpcErr) && rpcErr.Code == -32601 {
+			err = c.call(ctx, "session/load", params, &res)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if res.SessionID == "" {
+		res.SessionID = sessionID
+	}
+	return &res, nil
+}
+
 // SetConfigOption applies a configuration setting (such as "model" or "mode") on sessionID.
 func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value string) error {
 	params := map[string]any{
@@ -524,12 +563,34 @@ func (c *Client) Prompt(
 ) (*PromptResult, error) {
 	var textMu sync.Mutex
 	var sb strings.Builder
+	var limitExceeded atomic.Bool
+	var cancelOnce sync.Once
+
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	defer turnCancel()
+
+	maxBytes := c.maxOutputBytes.Load()
 
 	c.handlerMu.Lock()
 	c.onUpdate = func(u SessionUpdate) {
 		if u.Update.SessionUpdate == "agent_message_chunk" && u.Update.Content != nil {
+			chunk := u.Update.Content.Text
 			textMu.Lock()
-			sb.WriteString(u.Update.Content.Text)
+			if maxBytes > 0 && int64(sb.Len())+int64(len(chunk)) > maxBytes {
+				rem := int(maxBytes) - sb.Len()
+				if rem > 0 {
+					sb.WriteString(chunk[:rem])
+				}
+				textMu.Unlock()
+				if limitExceeded.CompareAndSwap(false, true) {
+					cancelOnce.Do(func() {
+						_ = c.Cancel(context.Background(), sessionID)
+						turnCancel()
+					})
+				}
+				return
+			}
+			sb.WriteString(chunk)
 			textMu.Unlock()
 		}
 		if onUpdate != nil {
@@ -547,16 +608,17 @@ func (c *Client) Prompt(
 	}
 
 	var res PromptResult
-	if err := c.call(ctx, "session/prompt", params, &res); err != nil {
-		textMu.Lock()
-		res.Text = sb.String()
-		textMu.Unlock()
-		return &res, err
-	}
-
+	err := c.call(turnCtx, "session/prompt", params, &res)
 	textMu.Lock()
 	res.Text = sb.String()
 	textMu.Unlock()
+
+	if limitExceeded.Load() {
+		return &res, ErrOutputLimitExceeded
+	}
+	if err != nil {
+		return &res, err
+	}
 	return &res, nil
 }
 

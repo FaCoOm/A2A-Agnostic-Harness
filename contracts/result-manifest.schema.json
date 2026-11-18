@@ -52,6 +52,7 @@
     "error": { "type": "string" },
     "cancellationVerified": { "type": "boolean" },
     "sessionRestored": { "type": "boolean" },
+    "sessionResetReason": { "type": "string" },
     "changePackage": {
       "type": "object",
       "properties": {

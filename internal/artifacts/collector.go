@@ -93,6 +93,60 @@ func CollectChangePackage(ctx context.Context, worktreePath, baseCommit string) 
 	}, nil
 }
 
+// VerifyPatchApplies proves that patch applies cleanly to baseCommit in repoPath
+// using an ephemeral detached Git worktree without mutating repoPath.
+func VerifyPatchApplies(ctx context.Context, repoPath, baseCommit, patch string) error {
+	if strings.TrimSpace(patch) == "" {
+		return nil
+	}
+	if repoPath == "" || baseCommit == "" {
+		return errors.New("repoPath and baseCommit are required")
+	}
+
+	tmpParent, err := os.MkdirTemp("", "patch-verify-*")
+	if err != nil {
+		return fmt.Errorf("create temp dir for patch verification: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpParent) }()
+
+	tmpWT := filepath.Join(tmpParent, "wt")
+	addCmd := exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "add", "--detach", tmpWT, baseCommit)
+	if out, err := addCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git worktree add for patch verify failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	defer func() {
+		_ = exec.CommandContext(context.Background(), "git", "-C", repoPath, "worktree", "remove", "--force", tmpWT).Run()
+		_ = os.RemoveAll(tmpWT)
+		_ = exec.CommandContext(context.Background(), "git", "-C", repoPath, "worktree", "prune").Run()
+	}()
+
+	return runGitApply(ctx, tmpWT, patch, true)
+}
+
+// ApplyPatch applies patch directly inside targetDir using git apply --binary.
+func ApplyPatch(ctx context.Context, targetDir, patch string) error {
+	if strings.TrimSpace(patch) == "" {
+		return nil
+	}
+	if targetDir == "" {
+		return errors.New("targetDir is required")
+	}
+	return runGitApply(ctx, targetDir, patch, false)
+}
+
+func runGitApply(ctx context.Context, targetDir, patch string, dryRun bool) error {
+	args := []string{"-C", targetDir, "apply", "--binary"}
+	if dryRun {
+		args = append(args, "--check")
+	}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Stdin = strings.NewReader(patch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git apply failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 // RunValidationProfile executes only pre-approved commands for profileName inside worktreePath.
 // It returns both the ValidationReport and derived ValidationStatus.
 func RunValidationProfile(ctx context.Context, worktreePath, profileName string) (*contracts.ValidationReport, contracts.ValidationStatus, error) {
