@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/FaCoOm/A2A-Agnostic-Harness/contracts/result-manifest.schema.json",
+  "title": "ResultManifest",
+  "description": "Independent, reviewable result manifest separating execution outcome, validation outcome, and lead acceptance.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "identity",
+    "executionStatus",
+    "validationStatus",
+    "acceptanceStatus",
+    "summary",
+    "createdAt"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "development.result.v1"
+    },
+    "identity": {
+      "type": "object",
+      "required": ["principalId", "requestId", "attemptId", "route", "workspaceId"],
+      "properties": {
+        "principalId": { "type": "string" },
+        "requestId": { "type": "string" },
+        "attemptId": { "type": "string" },
+        "route": { "type": "string", "enum": ["acp", "a2a"] },
+        "workspaceId": { "type": "string" },
+        "baseCommit": { "type": "string" },
+        "agySessionId": { "type": "string" },
+        "a2aTaskId": { "type": "string" },
+        "a2aContextId": { "type": "string" }
+      }
+    },
+    "executionStatus": {
+      "type": "string",
+      "enum": ["pending", "working", "input-required", "completed", "failed", "cancelled", "unknown"]
+    },
+    "validationStatus": {
+      "type": "string",
+      "enum": ["not-run", "passed", "failed"]
+    },
+    "acceptanceStatus": {
+      "type": "string",
+      "enum": ["pending", "accepted", "rejected"]
+    },
+    "runtimeVersion": { "type": "string" },
+    "model": { "type": "string" },
+    "summary": { "type": "string" },
+    "error": { "type": "string" },
+    "cancellationVerified": { "type": "boolean" },
+    "sessionRestored": { "type": "boolean" },
+    "changePackage": {
+      "type": "object",
+      "properties": {
+        "baseCommit": { "type": "string" },
+        "worktreePath": { "type": "string" },
+        "patch": { "type": "string" },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "action"],
+            "properties": {
+              "path": { "type": "string" },
+              "action": { "type": "string", "enum": ["added", "modified", "deleted", "renamed"] },
+              "binary": { "type": "boolean" },
+              "sha256": { "type": "string" },
+              "sizeBytes": { "type": "integer" }
+            }
+          }
+        }
+      }
+    },
+    "validationReport": {
+      "type": "object",
+      "properties": {
+        "profile": { "type": "string" },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "passed", "exitCode"],
+            "properties": {
+              "name": { "type": "string" },
+              "command": { "type": "string" },
+              "passed": { "type": "boolean" },
+              "exitCode": { "type": "integer" },
+              "output": { "type": "string" },
+              "durationMs": { "type": "integer" }
+            }
+          }
+        },
+        "checksNotRun": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

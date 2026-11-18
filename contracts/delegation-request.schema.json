@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/FaCoOm/A2A-Agnostic-Harness/contracts/delegation-request.schema.json",
+  "title": "DelegationRequest",
+  "description": "Application-level bounded coding/review delegation payload carried directly or inside an A2A DataPart.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "requestId",
+    "operation",
+    "workspace",
+    "instructions",
+    "policyProfile",
+    "validationProfile"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "development.delegation.v1"
+    },
+    "requestId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,128}$"
+    },
+    "contextId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,128}$"
+    },
+    "linkedFromTaskId": {
+      "type": "string"
+    },
+    "operation": {
+      "type": "string",
+      "enum": ["review", "implement", "validate"]
+    },
+    "workspace": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$"
+        },
+        "baseCommit": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{7,64}$"
+        }
+      }
+    },
+    "instructions": {
+      "type": "string",
+      "minLength": 1
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "priorArtifactIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "model": {
+      "type": "string"
+    },
+    "policyProfile": {
+      "type": "string",
+      "enum": ["read-only-review", "workspace-patch", "extension-standard"]
+    },
+    "validationProfile": {
+      "type": "string",
+      "enum": ["none", "git-diff-check", "go-test", "extension-standard"]
+    },
+    "deliverables": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["summary", "patch", "validation-report", "result-manifest"]
+      }
+    }
+  }
+}

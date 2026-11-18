@@ -1,0 +1,76 @@
+{
+  "runtime": {
+    "binaryPath": "agy",
+    "includeDefaultCustomizations": false,
+    "defaultArgs": [
+      "acp",
+      "--stdio",
+      "--include-default-customizations=false"
+    ],
+    "defaultModel": "gemini-3.8-flash",
+    "maxLineBytes": 16777216,
+    "startupTimeoutSeconds": 15,
+    "turnTimeoutSeconds": 300
+  },
+  "credentialPolicy": {
+    "separateCallerAndProviderAuth": true,
+    "automatedOrchestrationPreferredAuthMethods": [
+      "gemini-api-key",
+      "oauth-business",
+      "agent-platform"
+    ],
+    "localSingleOwnerQualificationAuthMethods": [
+      "oauth-personal"
+    ],
+    "note": "Keep caller Bearer tokens independent from AGY provider credentials. Use enterprise/API credentials for multi-caller or automated orchestration; consumer oauth-personal is restricted to local single-owner qualification."
+  },
+  "policyProfiles": {
+    "read-only-review": {
+      "acpMode": "default",
+      "allowWorkspaceEdits": false,
+      "allowTerminalExecution": false,
+      "autoDenyMutations": true
+    },
+    "workspace-patch": {
+      "acpMode": "accept-edits",
+      "allowWorkspaceEdits": true,
+      "allowTerminalExecution": false,
+      "autoDenyMutations": false
+    },
+    "extension-standard": {
+      "acpMode": "auto",
+      "allowWorkspaceEdits": true,
+      "allowTerminalExecution": true,
+      "autoDenyMutations": false
+    }
+  },
+  "validationProfiles": {
+    "none": [],
+    "git-diff-check": [
+      {
+        "name": "git-diff-check",
+        "command": "git",
+        "args": ["diff", "--check"]
+      }
+    ],
+    "go-test": [
+      {
+        "name": "go-test",
+        "command": "go",
+        "args": ["test", "./..."]
+      }
+    ],
+    "extension-standard": [
+      {
+        "name": "git-diff-check",
+        "command": "git",
+        "args": ["diff", "--check"]
+      },
+      {
+        "name": "go-test",
+        "command": "go",
+        "args": ["test", "./..."]
+      }
+    ]
+  }
+}

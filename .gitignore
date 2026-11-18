@@ -1,0 +1,22 @@
+# Build and test artifacts
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Runtime harness state and isolated worktrees
+.worktrees/
+.harness-state/
+.omo/
+
+# Local OS / editor clutter
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
