@@ -625,3 +625,79 @@ func TestCoordinatorInteractiveApprovalRoundTrip(t *testing.T) {
 		t.Fatalf("expected StatusCompleted, got %s", finalStatus)
 	}
 }
+
+func TestCoordinatorOutboundGuardrailsAndSecondWorkerProfile(t *testing.T) {
+	t.Parallel()
+
+	st, mgr, sha := setupCoordFixture(t)
+	coord, err := New(Config{
+		Store:               st,
+		Workspaces:          mgr,
+		WorkerID:            "opencode",
+		MaxDelegationDepth:  2,
+		AllowedDestinations: []string{"http://127.0.0.1:8080"},
+		WorkerFactory: func(ctx context.Context, workDir string) (ACPWorker, error) {
+			return &fakeWorker{workDir: workDir}, nil
+		},
+		A2AClient: &fakeA2ADispatcher{
+			manifest: &contracts.ResultManifest{
+				SchemaVersion:    contracts.ResultSchemaVersion,
+				ExecutionStatus:  contracts.StatusCompleted,
+				ValidationStatus: contracts.ValidationNotRun,
+				AcceptanceStatus: contracts.AcceptancePending,
+				Summary:          "Allowed A2A target ok",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New coordinator failed: %v", err)
+	}
+
+	// Exceeding MaxDelegationDepth is rejected
+	_, _, err = coord.Execute(context.Background(), "alice", contracts.DelegationRequest{
+		SchemaVersion:     contracts.RequestSchemaVersion,
+		RequestID:         "req-depth-fail",
+		DelegationDepth:   3,
+		Operation:         contracts.OpReview,
+		Workspace:         contracts.WorkspaceSpec{ID: "repo", BaseCommit: sha},
+		Instructions:      "Too deep",
+		PolicyProfile:     "read-only-review",
+		ValidationProfile: "none",
+	}, contracts.RouteACP, ExecOptions{CleanupWorktree: true})
+	if !errors.Is(err, ErrMaxDelegationDepth) {
+		t.Fatalf("expected ErrMaxDelegationDepth, got %v", err)
+	}
+
+	// Disallowed A2A targetDestination is rejected
+	_, _, err = coord.Execute(context.Background(), "alice", contracts.DelegationRequest{
+		SchemaVersion:     contracts.RequestSchemaVersion,
+		RequestID:         "req-dest-fail",
+		TargetDestination: "http://evil.example.com",
+		Operation:         contracts.OpReview,
+		Workspace:         contracts.WorkspaceSpec{ID: "repo", BaseCommit: sha},
+		Instructions:      "Bad dest",
+		PolicyProfile:     "read-only-review",
+		ValidationProfile: "none",
+	}, contracts.RouteA2A, ExecOptions{})
+	if !errors.Is(err, ErrDestinationNotAllowed) {
+		t.Fatalf("expected ErrDestinationNotAllowed, got %v", err)
+	}
+
+	// Allowed destination + valid depth + opencode worker identity recorded
+	mOC, _, err := coord.Execute(context.Background(), "alice", contracts.DelegationRequest{
+		SchemaVersion:     contracts.RequestSchemaVersion,
+		RequestID:         "req-oc-ok",
+		DelegationDepth:   1,
+		Operation:         contracts.OpReview,
+		Workspace:         contracts.WorkspaceSpec{ID: "repo", BaseCommit: sha},
+		Instructions:      "Review with OpenCode",
+		PolicyProfile:     "read-only-review",
+		ValidationProfile: "none",
+	}, contracts.RouteACP, ExecOptions{CleanupWorktree: true})
+	if err != nil {
+		t.Fatalf("OpenCode worker Execute failed: %v", err)
+	}
+	if mOC.Identity.WorkerID != "opencode" || mOC.Correlation().WorkerID != "opencode" {
+		t.Fatalf("expected workerId opencode in identity & correlation, got %+v", mOC.Identity)
+	}
+}

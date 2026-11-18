@@ -94,6 +94,12 @@ Both caller-facing routes were verified end-to-end against live `agy.EXE` `1.5.1
 - **Session Continuation & Output Bounds (`internal/acp/`, `internal/coordinator/`):** `ResumeSession` (`session/resume` -> `session/load` fallback) discloses `sessionRestored: false` + `sessionResetReason` on restoration failure; `SetMaxOutputBytes` cancels runaway turns with `ErrOutputLimitExceeded`.
 - **A2A 1.0 Sequence-Bound Approvals (`internal/a2a/`):** `AnswerQuestion` RPC method and `approval-question` task artifacts bind approvals to `(taskId, attemptId, questionId, sequence)` across A2A callers with replay protection.
 
+### 3.7 Milestone 4: Multi-Worker Onboarding, Kit Extraction, MCP Façade & Guardrails (`18 November 2026`)
+- **Second Qualified ACP Worker (`opencode 1.19.5`):** Verified `opencode acp --pure` via `qualify --worker opencode` (`protocolVersion: 1`, `sessionId: ses_e1312ea22ffeqh2GXG8vSTsVY6`) and live read-only delegation (`delegate --worker opencode --route acp` -> `executionStatus: "completed"`, `model: "omniroute/auto"`, `summary: "OPENCODE_LIVE_OK"`, `durationMs: 16607`).
+- **Extracted Harness Kit (`pkg/harnesskit/`):** Extracted shared `WorkerProfile`, `ResolveProfile`, Windows `.cmd`/`.bat` wrapper `ResolveOSCommand`, `NewACPClientForProfile`, and request builders (`NewReviewRequest`, `NewPatchRequest`) after proving cross-worker reuse across `agy` and `opencode`.
+- **Narrow MCP Stdio Façade (`integrations/mcp/`):** Added `serve-mcp` exposing `delegate_task`, `get_task`, `cancel_task`, `answer_question`, and `get_artifact` over MCP JSON-RPC 2.0 (`2024-11-05`).
+- **Outbound Guardrails, Correlation & Snapshots (`contracts/`, `internal/coordinator/`, `internal/store/`):** Added `MaxDelegationDepth`, `AllowedDestinations`, `CorrelationRecord` + `DurationMs`, and atomic `snapshot create` / `snapshot restore` for safe upgrades and rollback.
+
 ---
 
 ## 4. Architectural & Security Requisites
@@ -125,25 +131,31 @@ A2A-Agnostic-Harness/
 ├── .gitignore
 ├── go.mod                                  # github.com/FaCoOm/A2A-Agnostic-Harness (Go 1.26)
 ├── README.md
-├── cmd/agy-harness/main.go                 # CLI: qualify, delegate, serve-a2a, reconcile, apply-patch
+├── cmd/agy-harness/main.go                 # CLI: qualify, delegate, serve-a2a, serve-mcp, reconcile, apply-patch, snapshot
 ├── contracts/
 │   ├── delegation-request.schema.json      # development.delegation.v1 JSON Schema
 │   ├── result-manifest.schema.json         # development.result.v1 JSON Schema
-│   ├── types.go                            # Immutable domain types, validation, SHA-256 hash
+│   ├── types.go                            # Immutable domain types, CorrelationRecord, validation, SHA-256 hash
 │   └── types_test.go
 ├── docs/
 │   ├── adr/0001-dual-route-acp-a2a-architecture.md
 │   ├── agy-agent-harness-landscape-2026-11-18.md
 │   ├── architecture-development-plan.md
-│   └── compatibility.md                    # Live Milestone 0 matrix & evidence
+│   └── compatibility.md                    # Live Milestone 0-4 compatibility matrix & evidence
+├── integrations/
+│   └── mcp/                                # Narrow MCP stdio façade (5 bounded delegation tools)
 ├── internal/
 │   ├── a2a/                                # A2A 1.0 Agent Card, JSON-RPC 2.0, SSE & Client
 │   ├── acp/                                # Direct ACP stdio client, 16MB reader, policy mediator
 │   ├── artifacts/                          # Binary-safe git diff change package & validation runner
 │   ├── coordinator/                        # Dual-route orchestrator enforcing Common Execution Contract
-│   ├── store/                              # Atomic state store, idempotency, sequence-bound approvals
+│   ├── store/                              # Atomic state store, snapshots, idempotency, sequence-bound approvals
 │   └── workspace/                          # Registry, context ownership lock, detached Git worktrees
-├── profiles/agy/default-profile.json       # Pinned AGY 1.5.10 runtime profile & policy presets
+├── pkg/
+│   └── harnesskit/                         # Extracted multi-worker profiles, OS launcher & request builders
+├── profiles/
+│   ├── agy/default-profile.json            # Pinned AGY 1.5.10 runtime profile & credential/policy presets
+│   └── opencode/default-profile.json       # Pinned OpenCode 1.19.5 runtime profile & mode presets
 └── resources/
     └── project-setup-requisites-and-provisioning.md
 ```

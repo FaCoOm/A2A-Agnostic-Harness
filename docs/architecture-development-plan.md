@@ -1,6 +1,6 @@
 # AGY delegation: architecture and development plan
 
-Status: proposed; documentation and source research only. No AGY integration has been run or qualified. This plan supersedes the A2A-first recommendations in the [historical brief](../.agents/project-brief.md); the [repository landscape](agy-agent-harness-landscape-2026-11-18.md) remains background research.
+Status: **Milestones 0–4 implemented & live-qualified** (18 November 2026) across `agy 1.5.10` and `opencode 1.19.5`. See [compatibility.md](compatibility.md) and [pkg/harnesskit](../pkg/harnesskit/kit.go). This plan supersedes the A2A-first recommendations in the [historical brief](../.agents/project-brief.md); the [repository landscape](agy-agent-harness-landscape-2026-11-18.md) remains background research.
 
 ## Goal and boundaries
 

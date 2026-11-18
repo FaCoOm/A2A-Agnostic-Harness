@@ -28,6 +28,14 @@ func TestValidateRequest(t *testing.T) {
 		if err := ValidateRequest(validSampleRequest()); err != nil {
 			t.Fatalf("expected valid request, got error: %v", err)
 		}
+		ocReq := validSampleRequest()
+		ocReq.WorkerID = "opencode"
+		ocReq.Model = "omniroute/openrouter/deepseek/deepseek-v4.1-flash:free"
+		ocReq.DelegationDepth = 1
+		ocReq.TargetDestination = "http://127.0.0.1:8080"
+		if err := ValidateRequest(ocReq); err != nil {
+			t.Fatalf("expected valid opencode model/worker request, got: %v", err)
+		}
 	})
 
 	cases := []struct {
@@ -88,6 +96,14 @@ func TestValidateRequest(t *testing.T) {
 		{
 			name:   "invalid model identifier",
 			mutate: func(r *DelegationRequest) { r.Model = "model;rm -rf" },
+		},
+		{
+			name:   "invalid workerId",
+			mutate: func(r *DelegationRequest) { r.WorkerID = "bad/worker" },
+		},
+		{
+			name:   "negative delegationDepth",
+			mutate: func(r *DelegationRequest) { r.DelegationDepth = -1 },
 		},
 		{
 			name:   "invalid resumeSessionId",
@@ -162,5 +178,26 @@ func TestStatusAndRouteMethods(t *testing.T) {
 
 	if !RetentionAlwaysClean.IsValid() || !RetentionKeepOnFailure.IsValid() || !RetentionKeepUntilAccepted.IsValid() || RetentionPolicy("invalid").IsValid() {
 		t.Fatalf("unexpected retention policy validity check result")
+	}
+
+	m := ResultManifest{
+		SchemaVersion: ResultSchemaVersion,
+		Identity: IdentityRecord{
+			PrincipalID: "alice",
+			RequestID:   "req-1",
+			AttemptID:   "att-1",
+			Route:       RouteACP,
+			WorkerID:    "opencode",
+			WorkspaceID: "repo",
+			A2ATaskID:   "task-1",
+		},
+		ExecutionStatus:  StatusCompleted,
+		ValidationStatus: ValidationPassed,
+		AcceptanceStatus: AcceptancePending,
+		DurationMs:       42,
+	}
+	corr := m.Correlation()
+	if corr.WorkerID != "opencode" || corr.DurationMs != 42 || corr.A2ATaskID != "task-1" {
+		t.Fatalf("unexpected CorrelationRecord: %+v", corr)
 	}
 }

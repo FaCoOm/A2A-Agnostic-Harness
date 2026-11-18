@@ -17,12 +17,13 @@ import (
 	"time"
 
 	"github.com/FaCoOm/A2A-Agnostic-Harness/contracts"
+	mcpsrv "github.com/FaCoOm/A2A-Agnostic-Harness/integrations/mcp"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/a2a"
-	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/acp"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/artifacts"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/coordinator"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/store"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/workspace"
+	"github.com/FaCoOm/A2A-Agnostic-Harness/pkg/harnesskit"
 )
 
 func main() {
@@ -39,10 +40,14 @@ func main() {
 		err = runDelegate(os.Args[2:])
 	case "serve-a2a":
 		err = runServeA2A(os.Args[2:])
+	case "serve-mcp":
+		err = runServeMCP(os.Args[2:])
 	case "reconcile":
 		err = runReconcile(os.Args[2:])
 	case "apply-patch":
 		err = runApplyPatch(os.Args[2:])
+	case "snapshot":
+		err = runSnapshot(os.Args[2:])
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -57,25 +62,36 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Print(`agy-harness — Dual-route (Direct ACP / AGY-backed A2A 1.0) worker delegation harness
+	fmt.Print(`agy-harness — Multi-worker dual-route (Direct ACP / AGY-backed A2A 1.0 / MCP) delegation harness
 
 Usage:
-  agy-harness qualify     [--cwd PATH] [--binary agy] [--timeout 15s]
-  agy-harness delegate    [--route acp|a2a] [--workspace-id ID] [--repo PATH] [--instructions TEXT]
-  agy-harness serve-a2a   [--addr 127.0.0.1:8080] [--workspace-id ID] [--repo PATH] [--token SECRET]
+  agy-harness qualify     [--worker agy|opencode] [--cwd PATH] [--binary PATH] [--timeout 15s]
+  agy-harness delegate    [--worker agy|opencode] [--route acp|a2a] [--workspace-id ID] [--repo PATH] [--instructions TEXT]
+  agy-harness serve-a2a   [--worker agy|opencode] [--addr 127.0.0.1:8080] [--workspace-id ID] [--repo PATH] [--token SECRET]
+  agy-harness serve-mcp   [--worker agy|opencode] [--workspace-id ID] [--repo PATH] [--state-file PATH]
   agy-harness reconcile   --task-id ID --status cancelled|failed [--note TEXT] [--state-file PATH]
   agy-harness apply-patch --task-id ID [--target-dir .] [--dry-run] [--accept] [--state-file PATH]
+  agy-harness snapshot    --action create|restore --snapshot-file PATH [--state-file PATH]
 `)
 }
 
 func runQualify(args []string) error {
 	fs := flag.NewFlagSet("qualify", flag.ContinueOnError)
+	workerID := fs.String("worker", "agy", "Worker profile: agy or opencode")
 	cwd := fs.String("cwd", ".", "Working directory for ACP session/new")
-	binary := fs.String("binary", "agy", "Path to agy executable")
+	binary := fs.String("binary", "", "Optional override path to worker executable")
 	includeCust := fs.Bool("include-customizations", false, "Include default .agents/ customizations (slow scan)")
 	timeout := fs.Duration("timeout", 15*time.Second, "Qualification timeout")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	profile, err := harnesskit.ResolveProfile(*workerID, *includeCust)
+	if err != nil {
+		return err
+	}
+	if *binary != "" {
+		profile.Binary = *binary
 	}
 
 	absCwd, err := filepath.Abs(*cwd)
@@ -86,7 +102,7 @@ func runQualify(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
-	client, err := acp.NewProcessClient(ctx, *binary, coordinator.DefaultACPArgs(*includeCust), absCwd)
+	client, err := harnesskit.NewACPClientForProfile(ctx, profile, absCwd)
 	if err != nil {
 		return err
 	}
@@ -112,6 +128,7 @@ func runQualify(args []string) error {
 
 	report := map[string]any{
 		"qualifiedAt":          time.Now().UTC().Format(time.RFC3339),
+		"workerId":             profile.ID,
 		"cwd":                  absCwd,
 		"protocolVersion":      initRes.ProtocolVersion,
 		"agentInfo":            initRes.AgentInfo,
@@ -128,6 +145,7 @@ func runQualify(args []string) error {
 
 func runDelegate(args []string) error {
 	fs := flag.NewFlagSet("delegate", flag.ContinueOnError)
+	workerID := fs.String("worker", "agy", "Worker profile: agy or opencode")
 	routeStr := fs.String("route", "acp", "Delegation route: acp or a2a")
 	wsID := fs.String("workspace-id", "default", "Registered workspace ID")
 	repoPath := fs.String("repo", ".", "Repository path to register")
@@ -136,7 +154,7 @@ func runDelegate(args []string) error {
 	opStr := fs.String("operation", "review", "Operation: review | implement | validate")
 	policy := fs.String("policy", "read-only-review", "Policy profile")
 	validation := fs.String("validation", "none", "Validation profile")
-	model := fs.String("model", "gemini-3.8-flash", "Model identifier")
+	model := fs.String("model", "", "Model identifier (defaults to worker profile model)")
 	instructions := fs.String("instructions", "", "Task instructions")
 	a2aURL := fs.String("a2a-url", "", "Target A2A server URL when --route a2a")
 	token := fs.String("token", "", "Bearer token for A2A server")
@@ -154,7 +172,7 @@ func runDelegate(args []string) error {
 		*reqID = fmt.Sprintf("req-%d", time.Now().UnixNano())
 	}
 
-	coord, _, err := buildCoordinator(*wsID, *repoPath, *stateFile, *a2aURL, *token, *includeCust)
+	coord, _, err := buildCoordinator(*workerID, *wsID, *repoPath, *stateFile, *a2aURL, *token, *includeCust)
 	if err != nil {
 		return err
 	}
@@ -162,6 +180,7 @@ func runDelegate(args []string) error {
 	req := contracts.DelegationRequest{
 		SchemaVersion:     contracts.RequestSchemaVersion,
 		RequestID:         *reqID,
+		WorkerID:          *workerID,
 		Operation:         contracts.Operation(*opStr),
 		Workspace:         contracts.WorkspaceSpec{ID: *wsID, BaseCommit: *baseCommit},
 		Instructions:      *instructions,
@@ -189,6 +208,7 @@ func runDelegate(args []string) error {
 
 func runServeA2A(args []string) error {
 	fs := flag.NewFlagSet("serve-a2a", flag.ContinueOnError)
+	workerID := fs.String("worker", "agy", "Worker profile: agy or opencode")
 	addr := fs.String("addr", "127.0.0.1:8080", "Listen address")
 	wsID := fs.String("workspace-id", "default", "Registered workspace ID")
 	repoPath := fs.String("repo", ".", "Repository path to register")
@@ -199,7 +219,7 @@ func runServeA2A(args []string) error {
 		return err
 	}
 
-	coord, _, err := buildCoordinator(*wsID, *repoPath, *stateFile, "", "", *includeCust)
+	coord, _, err := buildCoordinator(*workerID, *wsID, *repoPath, *stateFile, "", "", *includeCust)
 	if err != nil {
 		return err
 	}
@@ -235,14 +255,45 @@ func runServeA2A(args []string) error {
 		_ = httpSrv.Shutdown(ctx)
 	}()
 
-	fmt.Fprintf(os.Stderr, "agy-harness A2A 1.0 server listening on http://%s\n", *addr)
+	fmt.Fprintf(os.Stderr, "agy-harness A2A 1.0 server (%s) listening on http://%s\n", *workerID, *addr)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
 }
 
-func buildCoordinator(wsID, repoPath, stateFile, a2aURL, token string, includeCust bool) (*coordinator.Coordinator, *workspace.Manager, error) {
+func runServeMCP(args []string) error {
+	fs := flag.NewFlagSet("serve-mcp", flag.ContinueOnError)
+	workerID := fs.String("worker", "agy", "Worker profile: agy or opencode")
+	wsID := fs.String("workspace-id", "default", "Registered workspace ID")
+	repoPath := fs.String("repo", ".", "Repository path to register")
+	stateFile := fs.String("state-file", ".harness-state/state.json", "State persistence file")
+	includeCust := fs.Bool("include-customizations", false, "Include default .agents/ customizations")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	coord, _, err := buildCoordinator(*workerID, *wsID, *repoPath, *stateFile, "", "", *includeCust)
+	if err != nil {
+		return err
+	}
+
+	srv, err := mcpsrv.NewServer(mcpsrv.Config{
+		Coordinator:        coord,
+		PrincipalID:        "mcp-caller",
+		DefaultWorkspaceID: *wsID,
+		CleanupWorktrees:   true,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	return srv.Serve(ctx, os.Stdin, os.Stdout)
+}
+
+func buildCoordinator(workerID, wsID, repoPath, stateFile, a2aURL, token string, includeCust bool) (*coordinator.Coordinator, *workspace.Manager, error) {
 	st, err := store.New(stateFile)
 	if err != nil {
 		return nil, nil, err
@@ -265,6 +316,7 @@ func buildCoordinator(wsID, repoPath, stateFile, a2aURL, token string, includeCu
 		Store:                 st,
 		Workspaces:            mgr,
 		A2AClient:             a2aDisp,
+		WorkerID:              workerID,
 		IncludeCustomizations: includeCust,
 	})
 	return coord, mgr, err
@@ -343,4 +395,39 @@ func runApplyPatch(args []string) error {
 	}
 	fmt.Printf("applied patch for task %s to %s (accepted=%v)\n", *taskID, *targetDir, *accept)
 	return nil
+}
+
+func runSnapshot(args []string) error {
+	fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
+	action := fs.String("action", "create", "Snapshot action: create | restore")
+	snapFile := fs.String("snapshot-file", "", "Path to snapshot JSON file")
+	stateFile := fs.String("state-file", ".harness-state/state.json", "State persistence file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *snapFile == "" {
+		return errors.New("--snapshot-file is required")
+	}
+
+	st, err := store.New(*stateFile)
+	if err != nil {
+		return err
+	}
+
+	switch *action {
+	case "create":
+		if err := st.CreateSnapshot(*snapFile); err != nil {
+			return err
+		}
+		fmt.Printf("snapshot created at %s\n", *snapFile)
+		return nil
+	case "restore":
+		if err := st.RestoreSnapshot(*snapFile); err != nil {
+			return err
+		}
+		fmt.Printf("snapshot restored from %s into %s\n", *snapFile, *stateFile)
+		return nil
+	default:
+		return fmt.Errorf("unknown snapshot action %q: expected create or restore", *action)
+	}
 }

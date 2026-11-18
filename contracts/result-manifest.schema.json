@@ -27,6 +27,7 @@
         "requestId": { "type": "string" },
         "attemptId": { "type": "string" },
         "route": { "type": "string", "enum": ["acp", "a2a"] },
+        "workerId": { "type": "string" },
         "workspaceId": { "type": "string" },
         "baseCommit": { "type": "string" },
         "agySessionId": { "type": "string" },
@@ -53,6 +54,7 @@
     "cancellationVerified": { "type": "boolean" },
     "sessionRestored": { "type": "boolean" },
     "sessionResetReason": { "type": "string" },
+    "durationMs": { "type": "integer", "minimum": 0 },
     "changePackage": {
       "type": "object",
       "properties": {

@@ -288,4 +288,25 @@ func TestPersistenceAndReconcileUnknown(t *testing.T) {
 	if _, err := New(badFile); err == nil {
 		t.Fatalf("expected error loading corrupt JSON state file")
 	}
+
+	// Snapshot and rollback verification
+	snapFile := filepath.Join(t.TempDir(), "backup", "snap.json")
+	if err := s2.CreateSnapshot(snapFile); err != nil {
+		t.Fatalf("CreateSnapshot failed: %v", err)
+	}
+	// Mutate s2 after snapshot
+	extra, _, err := s2.AdmitRequest("alice", sampleReq("req-post-snap", "ctx-post"), contracts.RouteACP)
+	if err != nil {
+		t.Fatalf("AdmitRequest after snapshot failed: %v", err)
+	}
+	// Restore snapshot rolls back extra task
+	if err := s2.RestoreSnapshot(snapFile); err != nil {
+		t.Fatalf("RestoreSnapshot failed: %v", err)
+	}
+	if _, err := s2.GetTask("alice", extra.TaskID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected post-snapshot task %s to be rolled back, got err=%v", extra.TaskID, err)
+	}
+	if _, err := s2.GetTask("alice", rec.TaskID); err != nil {
+		t.Fatalf("expected pre-snapshot task %s preserved after restore, got err=%v", rec.TaskID, err)
+	}
 }

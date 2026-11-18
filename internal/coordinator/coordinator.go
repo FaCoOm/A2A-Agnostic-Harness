@@ -15,6 +15,12 @@ import (
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/artifacts"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/store"
 	"github.com/FaCoOm/A2A-Agnostic-Harness/internal/workspace"
+	"github.com/FaCoOm/A2A-Agnostic-Harness/pkg/harnesskit"
+)
+
+var (
+	ErrMaxDelegationDepth    = errors.New("delegationDepth exceeds configured MaxDelegationDepth")
+	ErrDestinationNotAllowed = errors.New("targetDestination is not in AllowedDestinations")
 )
 
 // ACPWorker abstracts the ACP client methods required for one delegation attempt.
@@ -64,18 +70,24 @@ type Config struct {
 	Workspaces            *workspace.Manager
 	WorkerFactory         WorkerFactory
 	A2AClient             A2ADispatcher
+	WorkerID              string
 	DefaultModel          string
 	IncludeCustomizations bool
+	MaxDelegationDepth    int
+	AllowedDestinations   []string
 }
 
 // Coordinator manages admission, workspace allocation, route dispatch,
 // cancellation, and result verification across ACP and A2A routes.
 type Coordinator struct {
-	store         *store.Store
-	workspaces    *workspace.Manager
-	workerFactory WorkerFactory
-	a2aClient     A2ADispatcher
-	defaultModel  string
+	store               *store.Store
+	workspaces          *workspace.Manager
+	workerFactory       WorkerFactory
+	a2aClient           A2ADispatcher
+	workerProfile       harnesskit.WorkerProfile
+	defaultModel        string
+	maxDelegationDepth  int
+	allowedDestinations map[string]bool
 
 	activeMu sync.Mutex
 	active   map[string]activeExecution // taskID -> cancel/session controls
@@ -93,7 +105,7 @@ type activeExecution struct {
 	sessionID string
 }
 
-// New creates a Coordinator. If WorkerFactory is nil, defaultProcessFactory is used.
+// New creates a Coordinator. If WorkerFactory is nil, the resolved profile factory is used.
 func New(cfg Config) (*Coordinator, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("store is required")
@@ -101,45 +113,80 @@ func New(cfg Config) (*Coordinator, error) {
 	if cfg.Workspaces == nil {
 		return nil, errors.New("workspace manager is required")
 	}
+	profile, err := harnesskit.ResolveProfile(cfg.WorkerID, cfg.IncludeCustomizations)
+	if err != nil {
+		return nil, err
+	}
+
 	factory := cfg.WorkerFactory
 	if factory == nil {
-		factory = DefaultProcessWorkerFactory(cfg.IncludeCustomizations)
+		factory = func(ctx context.Context, workDir string) (ACPWorker, error) {
+			return harnesskit.NewACPClientForProfile(ctx, profile, workDir)
+		}
 	}
 	model := cfg.DefaultModel
 	if model == "" {
-		model = "gemini-3.8-flash"
+		model = profile.DefaultModel
 	}
+	maxDepth := cfg.MaxDelegationDepth
+	if maxDepth <= 0 {
+		maxDepth = 3
+	}
+	var allowed map[string]bool
+	if len(cfg.AllowedDestinations) > 0 {
+		allowed = make(map[string]bool, len(cfg.AllowedDestinations))
+		for _, d := range cfg.AllowedDestinations {
+			allowed[strings.TrimRight(strings.TrimSpace(d), "/")] = true
+		}
+	}
+
 	return &Coordinator{
-		store:         cfg.Store,
-		workspaces:    cfg.Workspaces,
-		workerFactory: factory,
-		a2aClient:     cfg.A2AClient,
-		defaultModel:     model,
-		active:           make(map[string]activeExecution),
-		pendingApprovals: make(map[string]chan contracts.ApprovalAnswer),
-		subscribers:      make(map[string][]chan TaskEvent),
+		store:               cfg.Store,
+		workspaces:          cfg.Workspaces,
+		workerFactory:       factory,
+		a2aClient:           cfg.A2AClient,
+		workerProfile:       profile,
+		defaultModel:        model,
+		maxDelegationDepth:  maxDepth,
+		allowedDestinations: allowed,
+		active:              make(map[string]activeExecution),
+		pendingApprovals:    make(map[string]chan contracts.ApprovalAnswer),
+		subscribers:         make(map[string][]chan TaskEvent),
 	}, nil
 }
 
 // DefaultACPArgs returns the CLI arguments for launching agy acp --stdio,
 // disabling default .agents/ customization scans unless opt-in is true.
 func DefaultACPArgs(includeCustomizations bool) []string {
-	if includeCustomizations {
-		return []string{"acp", "--stdio", "--include-default-customizations=true"}
-	}
-	return []string{"acp", "--stdio", "--include-default-customizations=false"}
+	return harnesskit.AGYProfile(includeCustomizations).Args
 }
 
 // DefaultProcessWorkerFactory creates a WorkerFactory launching local agy acp --stdio.
 func DefaultProcessWorkerFactory(includeCustomizations bool) WorkerFactory {
-	args := DefaultACPArgs(includeCustomizations)
+	profile := harnesskit.AGYProfile(includeCustomizations)
 	return func(ctx context.Context, workDir string) (ACPWorker, error) {
-		return acp.NewProcessClient(ctx, "agy", args, workDir)
+		return harnesskit.NewACPClientForProfile(ctx, profile, workDir)
 	}
+}
+
+func (c *Coordinator) checkOutboundGuardrails(req contracts.DelegationRequest, route contracts.Route) error {
+	if req.DelegationDepth > c.maxDelegationDepth {
+		return fmt.Errorf("%w: got %d, max %d", ErrMaxDelegationDepth, req.DelegationDepth, c.maxDelegationDepth)
+	}
+	if len(c.allowedDestinations) > 0 && (route == contracts.RouteA2A || req.TargetDestination != "") {
+		dest := strings.TrimRight(strings.TrimSpace(req.TargetDestination), "/")
+		if !c.allowedDestinations[dest] {
+			return fmt.Errorf("%w: %q", ErrDestinationNotAllowed, req.TargetDestination)
+		}
+	}
+	return nil
 }
 
 // Execute synchronously admits and runs a bounded delegation request on route.
 func (c *Coordinator) Execute(ctx context.Context, principalID string, req contracts.DelegationRequest, route contracts.Route, opts ExecOptions) (*contracts.ResultManifest, bool, error) {
+	if err := c.checkOutboundGuardrails(req, route); err != nil {
+		return nil, false, err
+	}
 	rec, deduped, err := c.store.AdmitRequest(principalID, req, route)
 	if err != nil {
 		return nil, false, err
@@ -155,6 +202,7 @@ func (c *Coordinator) Execute(ctx context.Context, principalID string, req contr
 				RequestID:    rec.RequestID,
 				AttemptID:    rec.CurrentAttemptID,
 				Route:        rec.Route,
+				WorkerID:     c.workerIDForRequest(rec.Request),
 				WorkspaceID:  rec.Request.Workspace.ID,
 				BaseCommit:   rec.Request.Workspace.BaseCommit,
 				AGYSessionID: rec.AGYSessionID,
@@ -175,6 +223,9 @@ func (c *Coordinator) Execute(ctx context.Context, principalID string, req contr
 
 // SubmitAsync admits a request and executes it in a background goroutine.
 func (c *Coordinator) SubmitAsync(ctx context.Context, principalID string, req contracts.DelegationRequest, route contracts.Route, opts ExecOptions) (*store.TaskRecord, bool, error) {
+	if err := c.checkOutboundGuardrails(req, route); err != nil {
+		return nil, false, err
+	}
 	rec, deduped, err := c.store.AdmitRequest(principalID, req, route)
 	if err != nil || deduped {
 		return rec, deduped, err
@@ -356,9 +407,18 @@ func (c *Coordinator) clearActive(taskID string) {
 	c.activeMu.Unlock()
 }
 
+func (c *Coordinator) workerIDForRequest(req contracts.DelegationRequest) string {
+	if req.WorkerID != "" {
+		return req.WorkerID
+	}
+	if c.workerProfile.ID != "" {
+		return c.workerProfile.ID
+	}
+	return "agy"
+}
+
 func (c *Coordinator) runAdmitted(ctx context.Context, rec *store.TaskRecord, opts ExecOptions) *contracts.ResultManifest {
 	defer c.clearActive(rec.TaskID)
-
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	c.setActiveCancel(rec.TaskID, cancel)
@@ -368,20 +428,21 @@ func (c *Coordinator) runAdmitted(ctx context.Context, rec *store.TaskRecord, op
 		RequestID:    rec.RequestID,
 		AttemptID:    rec.CurrentAttemptID,
 		Route:        rec.Route,
+		WorkerID:     c.workerIDForRequest(rec.Request),
 		WorkspaceID:  rec.Request.Workspace.ID,
 		BaseCommit:   rec.Request.Workspace.BaseCommit,
 		A2ATaskID:    rec.TaskID,
 		A2AContextID: rec.ContextID,
 	}
 
+	startedAt := time.Now()
 	if rec.Route == contracts.RouteA2A {
-		return c.runRemoteA2A(runCtx, rec, identity)
+		return c.runRemoteA2A(runCtx, rec, identity, startedAt)
 	}
-
-	return c.runLocalACP(runCtx, rec, identity, opts)
+	return c.runLocalACP(runCtx, rec, identity, opts, startedAt)
 }
 
-func (c *Coordinator) runRemoteA2A(ctx context.Context, rec *store.TaskRecord, identity contracts.IdentityRecord) *contracts.ResultManifest {
+func (c *Coordinator) runRemoteA2A(ctx context.Context, rec *store.TaskRecord, identity contracts.IdentityRecord, startedAt time.Time) *contracts.ResultManifest {
 	if c.a2aClient == nil {
 		m := contracts.ResultManifest{
 			SchemaVersion:    contracts.ResultSchemaVersion,
@@ -434,12 +495,13 @@ func (c *Coordinator) runRemoteA2A(ctx context.Context, rec *store.TaskRecord, i
 	if merged.Identity.A2AContextID == "" {
 		merged.Identity.A2AContextID = identity.A2AContextID
 	}
+	merged.DurationMs = time.Since(startedAt).Milliseconds()
 	_ = c.store.CompleteAttempt(rec.TaskID, rec.CurrentAttemptID, merged)
 	c.publish(TaskEvent{TaskID: rec.TaskID, Status: merged.ExecutionStatus, Manifest: &merged, Timestamp: time.Now().UTC()})
 	return &merged
 }
 
-func (c *Coordinator) runLocalACP(ctx context.Context, rec *store.TaskRecord, identity contracts.IdentityRecord, opts ExecOptions) *contracts.ResultManifest {
+func (c *Coordinator) runLocalACP(ctx context.Context, rec *store.TaskRecord, identity contracts.IdentityRecord, opts ExecOptions, startedAt time.Time) *contracts.ResultManifest {
 	writable := rec.Request.Operation == contracts.OpImplement
 	alloc, err := c.workspaces.Allocate(ctx, rec.Request.Workspace.ID, rec.ContextID, rec.CurrentAttemptID, rec.Request.Workspace.BaseCommit, writable)
 	if err != nil {
@@ -535,6 +597,9 @@ func (c *Coordinator) runLocalACP(ctx context.Context, rec *store.TaskRecord, id
 	if model != "" {
 		_ = worker.SetConfigOption(ctx, sessRes.SessionID, "model", model)
 	}
+	if mode := c.workerProfile.ModeForPolicy(rec.Request.PolicyProfile); mode != "" {
+		_ = worker.SetConfigOption(ctx, sessRes.SessionID, "mode", mode)
+	}
 
 	if err := c.store.MarkWorking(rec.TaskID, rec.CurrentAttemptID, sessRes.SessionID); err != nil {
 		cleanupOnExit = shouldCleanupWorktree(retention, opts.CleanupWorktree, contracts.StatusFailed, contracts.ValidationNotRun)
@@ -612,6 +677,7 @@ func (c *Coordinator) runLocalACP(ctx context.Context, rec *store.TaskRecord, id
 		Summary:            summary,
 		SessionRestored:    sessionRestored,
 		SessionResetReason: sessionResetReason,
+		DurationMs:         time.Since(startedAt).Milliseconds(),
 		ChangePackage:      chgPkg,
 		ValidationReport:   valRep,
 		CreatedAt:          time.Now().UTC(),

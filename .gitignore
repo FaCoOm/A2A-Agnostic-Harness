@@ -20,3 +20,4 @@ coverage.txt
 Thumbs.db
 *.tmp
 *.log
+.agents/

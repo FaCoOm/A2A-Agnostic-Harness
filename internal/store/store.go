@@ -104,6 +104,14 @@ func (s *Store) Save() error {
 	if s.filePath == "" {
 		return nil
 	}
+	return s.CreateSnapshot(s.filePath)
+}
+
+// CreateSnapshot atomically writes a consistent state backup to destPath.
+func (s *Store) CreateSnapshot(destPath string) error {
+	if destPath == "" {
+		return errors.New("snapshot destination path is required")
+	}
 	s.mu.RLock()
 	ps := persistedState{
 		Tasks:       s.tasks,
@@ -114,8 +122,39 @@ func (s *Store) Save() error {
 	if err != nil {
 		return fmt.Errorf("marshal store state: %w", err)
 	}
+	return writeJSONAtomic(destPath, raw)
+}
 
-	dir := filepath.Dir(s.filePath)
+// RestoreSnapshot replaces current state with the verified snapshot at srcPath
+// and persists it to the store's configured filePath (if any).
+func (s *Store) RestoreSnapshot(srcPath string) error {
+	if srcPath == "" {
+		return errors.New("snapshot source path is required")
+	}
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return fmt.Errorf("read snapshot %s: %w", srcPath, err)
+	}
+	var ps persistedState
+	if err := json.Unmarshal(data, &ps); err != nil {
+		return fmt.Errorf("unmarshal snapshot: %w", err)
+	}
+	if ps.Tasks == nil {
+		ps.Tasks = make(map[string]*TaskRecord)
+	}
+	if ps.Idempotency == nil {
+		ps.Idempotency = make(map[string]string)
+	}
+
+	s.mu.Lock()
+	s.tasks = ps.Tasks
+	s.idempotency = ps.Idempotency
+	s.mu.Unlock()
+	return s.Save()
+}
+
+func writeJSONAtomic(destPath string, raw []byte) error {
+	dir := filepath.Dir(destPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create store dir: %w", err)
 	}
@@ -133,7 +172,7 @@ func (s *Store) Save() error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("close temp state file: %w", err)
 	}
-	if err := os.Rename(tmpName, s.filePath); err != nil {
+	if err := os.Rename(tmpName, destPath); err != nil {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("atomic rename store file: %w", err)
 	}

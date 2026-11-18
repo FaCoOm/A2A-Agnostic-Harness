@@ -1,0 +1,34 @@
+{
+  "runtime": {
+    "workerId": "opencode",
+    "binaryPath": "opencode",
+    "defaultArgs": [
+      "acp",
+      "--pure"
+    ],
+    "defaultModel": "omniroute/auto",
+    "maxLineBytes": 16777216,
+    "startupTimeoutSeconds": 15,
+    "turnTimeoutSeconds": 300
+  },
+  "policyProfiles": {
+    "read-only-review": {
+      "acpMode": "plan",
+      "allowWorkspaceEdits": false,
+      "allowTerminalExecution": false,
+      "autoDenyMutations": true
+    },
+    "workspace-patch": {
+      "acpMode": "build",
+      "allowWorkspaceEdits": true,
+      "allowTerminalExecution": false,
+      "autoDenyMutations": false
+    },
+    "extension-standard": {
+      "acpMode": "build",
+      "allowWorkspaceEdits": true,
+      "allowTerminalExecution": true,
+      "autoDenyMutations": false
+    }
+  }
+}

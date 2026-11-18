@@ -101,6 +101,7 @@ type IdentityRecord struct {
 	RequestID    string `json:"requestId"`
 	AttemptID    string `json:"attemptId"`
 	Route        Route  `json:"route"`
+	WorkerID     string `json:"workerId,omitempty"`
 	WorkspaceID  string `json:"workspaceId"`
 	BaseCommit   string `json:"baseCommit,omitempty"`
 	AGYSessionID string `json:"agySessionId,omitempty"`
@@ -127,6 +128,9 @@ type DelegationRequest struct {
 	ContextID         string          `json:"contextId,omitempty"`
 	LinkedFromTaskID  string          `json:"linkedFromTaskId,omitempty"`
 	ResumeSessionID   string          `json:"resumeSessionId,omitempty"`
+	WorkerID          string          `json:"workerId,omitempty"`
+	DelegationDepth   int             `json:"delegationDepth,omitempty"`
+	TargetDestination string          `json:"targetDestination,omitempty"`
 	Operation         Operation       `json:"operation"`
 	Workspace         WorkspaceSpec   `json:"workspace"`
 	Instructions      string          `json:"instructions"`
@@ -210,13 +214,54 @@ type ResultManifest struct {
 	CancellationVerified bool              `json:"cancellationVerified,omitempty"`
 	SessionRestored      bool              `json:"sessionRestored,omitempty"`
 	SessionResetReason   string            `json:"sessionResetReason,omitempty"`
+	DurationMs           int64             `json:"durationMs,omitempty"`
 	ChangePackage        *ChangePackage    `json:"changePackage,omitempty"`
 	ValidationReport     *ValidationReport `json:"validationReport,omitempty"`
 	CreatedAt            time.Time         `json:"createdAt"`
 }
 
+// CorrelationRecord captures non-sensitive observability identifiers and outcomes
+// connecting principal, request, task, context, attempt, worker, workspace, and session.
+type CorrelationRecord struct {
+	PrincipalID      string           `json:"principalId"`
+	RequestID        string           `json:"requestId"`
+	A2ATaskID        string           `json:"a2aTaskId,omitempty"`
+	A2AContextID     string           `json:"a2aContextId,omitempty"`
+	AttemptID        string           `json:"attemptId"`
+	Route            Route            `json:"route"`
+	WorkerID         string           `json:"workerId,omitempty"`
+	WorkspaceID      string           `json:"workspaceId"`
+	BaseCommit       string           `json:"baseCommit,omitempty"`
+	AGYSessionID     string           `json:"agySessionId,omitempty"`
+	ExecutionStatus  ExecutionStatus  `json:"executionStatus"`
+	ValidationStatus ValidationStatus `json:"validationStatus"`
+	AcceptanceStatus AcceptanceStatus `json:"acceptanceStatus"`
+	DurationMs       int64            `json:"durationMs,omitempty"`
+}
+
+// Correlation returns the non-sensitive operational correlation record for m.
+func (m ResultManifest) Correlation() CorrelationRecord {
+	return CorrelationRecord{
+		PrincipalID:      m.Identity.PrincipalID,
+		RequestID:        m.Identity.RequestID,
+		A2ATaskID:        m.Identity.A2ATaskID,
+		A2AContextID:     m.Identity.A2AContextID,
+		AttemptID:        m.Identity.AttemptID,
+		Route:            m.Identity.Route,
+		WorkerID:         m.Identity.WorkerID,
+		WorkspaceID:      m.Identity.WorkspaceID,
+		BaseCommit:       m.Identity.BaseCommit,
+		AGYSessionID:     m.Identity.AGYSessionID,
+		ExecutionStatus:  m.ExecutionStatus,
+		ValidationStatus: m.ValidationStatus,
+		AcceptanceStatus: m.AcceptanceStatus,
+		DurationMs:       m.DurationMs,
+	}
+}
+
 var (
 	safeIDRegex   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	modelIDRegex  = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,256}$`)
 	hexCommitRe   = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 	allowedPolicy = map[string]bool{
 		"read-only-review":   true,
@@ -279,8 +324,14 @@ func ValidateRequest(req DelegationRequest) error {
 			return fmt.Errorf("unsupported deliverable %q", d)
 		}
 	}
-	if req.Model != "" && !safeIDRegex.MatchString(req.Model) {
+	if req.Model != "" && (!modelIDRegex.MatchString(req.Model) || strings.Contains(req.Model, "..")) {
 		return fmt.Errorf("invalid model identifier %q", req.Model)
+	}
+	if req.WorkerID != "" && !safeIDRegex.MatchString(req.WorkerID) {
+		return fmt.Errorf("invalid workerId %q", req.WorkerID)
+	}
+	if req.DelegationDepth < 0 {
+		return fmt.Errorf("delegationDepth must be non-negative, got %d", req.DelegationDepth)
 	}
 	if req.ResumeSessionID != "" && !safeIDRegex.MatchString(req.ResumeSessionID) {
 		return fmt.Errorf("invalid resumeSessionId %q", req.ResumeSessionID)

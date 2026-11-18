@@ -34,6 +34,17 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9._-]{1,128}$"
     },
+    "workerId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,128}$"
+    },
+    "delegationDepth": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "targetDestination": {
+      "type": "string"
+    },
     "retentionPolicy": {
       "type": "string",
       "enum": ["always-clean", "keep-on-failure", "keep-until-accepted"]
