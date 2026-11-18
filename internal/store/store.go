@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -291,7 +293,7 @@ func (s *Store) findTaskLocked(taskID string) (*TaskRecord, bool) {
 // MarkWorking transitions a non-terminal active attempt to working and records the AGY session ID.
 func (s *Store) MarkWorking(taskID, attemptID, agySessionID string) error {
 	s.mu.Lock()
-	rec, ok := s.tasks[taskID]
+	rec, ok := s.findTaskLocked(taskID)
 	if !ok {
 		s.mu.Unlock()
 		return ErrNotFound
@@ -317,7 +319,7 @@ func (s *Store) MarkWorking(taskID, attemptID, agySessionID string) error {
 // and attemptID matches the current active attempt.
 func (s *Store) CompleteAttempt(taskID, attemptID string, manifest contracts.ResultManifest) error {
 	s.mu.Lock()
-	rec, ok := s.tasks[taskID]
+	rec, ok := s.findTaskLocked(taskID)
 	if !ok {
 		s.mu.Unlock()
 		return ErrNotFound
@@ -357,7 +359,7 @@ func (s *Store) ReconcileUnknown(principalID, taskID string, status contracts.Ex
 		return nil, fmt.Errorf("reconcile requires terminal status, got %q", status)
 	}
 	s.mu.Lock()
-	rec, ok := s.tasks[taskID]
+	rec, ok := s.findTaskLocked(taskID)
 	if !ok {
 		s.mu.Unlock()
 		return nil, ErrNotFound
@@ -390,7 +392,7 @@ func (s *Store) ReconcileUnknown(principalID, taskID string, status contracts.Ex
 // and sets the task status to input-required.
 func (s *Store) RecordQuestion(taskID, attemptID, prompt, toolKind string, options []string) (contracts.ApprovalQuestion, error) {
 	s.mu.Lock()
-	rec, ok := s.tasks[taskID]
+	rec, ok := s.findTaskLocked(taskID)
 	if !ok {
 		s.mu.Unlock()
 		return contracts.ApprovalQuestion{}, ErrNotFound
@@ -467,8 +469,77 @@ func (s *Store) AnswerQuestion(ans contracts.ApprovalAnswer) error {
 	return s.Save()
 }
 
+// TaskFilter selects tasks returned by Store.ListTasks. Empty fields match all records.
+type TaskFilter struct {
+	PrincipalID string
+	Status      contracts.ExecutionStatus
+	Acceptance  contracts.AcceptanceStatus
+	WorkspaceID string
+	WorkerID    string
+	Limit       int
+}
+
+// ListTasks returns cloned task records matching filter, ordered newest-updated first.
+func (s *Store) ListTasks(filter TaskFilter) []*TaskRecord {
+	s.mu.RLock()
+	out := make([]*TaskRecord, 0, len(s.tasks))
+	for _, rec := range s.tasks {
+		if !matchesFilter(rec, filter) {
+			continue
+		}
+		out = append(out, cloneTaskRecord(rec))
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].TaskID < out[j].TaskID
+	})
+
+	if filter.Limit > 0 && len(out) > filter.Limit {
+		return out[:filter.Limit]
+	}
+	return out
+}
+
+func matchesFilter(rec *TaskRecord, f TaskFilter) bool {
+	if f.PrincipalID != "" && rec.PrincipalID != f.PrincipalID {
+		return false
+	}
+	if f.Status != "" && rec.Status != f.Status {
+		return false
+	}
+	if f.WorkspaceID != "" && !strings.EqualFold(rec.Request.Workspace.ID, f.WorkspaceID) {
+		return false
+	}
+	if f.WorkerID != "" {
+		wID := rec.Request.WorkerID
+		if rec.Manifest != nil && rec.Manifest.Identity.WorkerID != "" {
+			wID = rec.Manifest.Identity.WorkerID
+		}
+		if !strings.EqualFold(wID, f.WorkerID) {
+			return false
+		}
+	}
+	if f.Acceptance != "" {
+		acc := contracts.AcceptancePending
+		if rec.Manifest != nil && rec.Manifest.AcceptanceStatus != "" {
+			acc = rec.Manifest.AcceptanceStatus
+		}
+		if acc != f.Acceptance {
+			return false
+		}
+	}
+	return true
+}
+
 // SetAcceptance lets the lead harness record acceptance independently of execution/validation.
 func (s *Store) SetAcceptance(principalID, taskID string, acc contracts.AcceptanceStatus) (*TaskRecord, error) {
+	if !acc.IsValid() {
+		return nil, fmt.Errorf("invalid acceptanceStatus %q", acc)
+	}
 	s.mu.Lock()
 	rec, ok := s.findTaskLocked(taskID)
 	if !ok {

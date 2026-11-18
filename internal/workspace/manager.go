@@ -217,3 +217,59 @@ func sanitizeSegment(s string) string {
 	repl := strings.NewReplacer("/", "-", `\`, "-", ":", "-", "..", "-")
 	return repl.Replace(s)
 }
+
+// PruneReport summarizes removed and retained worktree directories beneath worktreeRoot.
+type PruneReport struct {
+	WorktreeRoot string   `json:"worktreeRoot"`
+	DryRun       bool     `json:"dryRun"`
+	Removed      []string `json:"removed,omitempty"`
+	Kept         []string `json:"kept,omitempty"`
+}
+
+// PruneWorktrees inspects subdirectories under worktreeRoot, removes any directory for which
+// shouldKeep(dirName) returns false (unless dryRun is true), and prunes stale Git metadata.
+func PruneWorktrees(ctx context.Context, repoPath, worktreeRoot string, shouldKeep func(dirName string) bool, dryRun bool) (PruneReport, error) {
+	absRoot, err := filepath.Abs(worktreeRoot)
+	if err != nil {
+		return PruneReport{}, fmt.Errorf("resolve worktreeRoot: %w", err)
+	}
+	report := PruneReport{
+		WorktreeRoot: absRoot,
+		DryRun:       dryRun,
+	}
+
+	entries, err := os.ReadDir(absRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return report, nil
+		}
+		return report, fmt.Errorf("read worktreeRoot: %w", err)
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if shouldKeep != nil && shouldKeep(name) {
+			report.Kept = append(report.Kept, name)
+			continue
+		}
+		fullPath := filepath.Join(absRoot, name)
+		if !dryRun {
+			if repoPath != "" {
+				if err := removeWorktree(ctx, repoPath, fullPath); err != nil {
+					return report, err
+				}
+			} else if err := os.RemoveAll(fullPath); err != nil {
+				return report, fmt.Errorf("remove worktree dir %s: %w", fullPath, err)
+			}
+		}
+		report.Removed = append(report.Removed, name)
+	}
+
+	if !dryRun && repoPath != "" {
+		_ = exec.CommandContext(ctx, "git", "-C", repoPath, "worktree", "prune").Run()
+	}
+	return report, nil
+}

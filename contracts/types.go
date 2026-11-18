@@ -81,6 +81,11 @@ const (
 	AcceptanceRejected AcceptanceStatus = "rejected"
 )
 
+// IsValid reports whether a is a recognized lead acceptance status.
+func (a AcceptanceStatus) IsValid() bool {
+	return a == AcceptancePending || a == AcceptanceAccepted || a == AcceptanceRejected
+}
+
 // RetentionPolicy governs whether an isolated execution worktree is deleted or preserved.
 type RetentionPolicy string
 

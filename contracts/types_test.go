@@ -179,6 +179,9 @@ func TestStatusAndRouteMethods(t *testing.T) {
 	if !RetentionAlwaysClean.IsValid() || !RetentionKeepOnFailure.IsValid() || !RetentionKeepUntilAccepted.IsValid() || RetentionPolicy("invalid").IsValid() {
 		t.Fatalf("unexpected retention policy validity check result")
 	}
+	if !AcceptancePending.IsValid() || !AcceptanceAccepted.IsValid() || !AcceptanceRejected.IsValid() || AcceptanceStatus("approved").IsValid() {
+		t.Fatalf("unexpected acceptance status validity check result")
+	}
 
 	m := ResultManifest{
 		SchemaVersion: ResultSchemaVersion,

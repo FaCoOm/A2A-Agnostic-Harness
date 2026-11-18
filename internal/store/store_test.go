@@ -310,3 +310,54 @@ func TestPersistenceAndReconcileUnknown(t *testing.T) {
 		t.Fatalf("expected pre-snapshot task %s preserved after restore, got err=%v", rec.TaskID, err)
 	}
 }
+
+func TestListTasksFiltersAndInvalidAcceptance(t *testing.T) {
+	t.Parallel()
+
+	s, _ := New("")
+	req1 := sampleReq("req-list-1", "ctx-l1")
+	req1.WorkerID = "agy"
+	t1, _, _ := s.AdmitRequest("alice", req1, contracts.RouteACP)
+	_ = s.CompleteAttempt(t1.TaskID, t1.CurrentAttemptID, contracts.ResultManifest{
+		Identity:         contracts.IdentityRecord{PrincipalID: "alice", RequestID: req1.RequestID, AttemptID: t1.CurrentAttemptID, Route: contracts.RouteACP, WorkerID: "agy", WorkspaceID: "repo-a", A2ATaskID: t1.TaskID},
+		ExecutionStatus:  contracts.StatusCompleted,
+		ValidationStatus: contracts.ValidationPassed,
+		AcceptanceStatus: contracts.AcceptancePending,
+		Summary:          "done 1",
+	})
+
+	req2 := sampleReq("req-list-2", "ctx-l2")
+	req2.WorkerID = "opencode"
+	req2.Workspace.ID = "repo-b"
+	t2, _, _ := s.AdmitRequest("bob", req2, contracts.RouteA2A)
+	_ = s.CompleteAttempt(t2.TaskID, t2.CurrentAttemptID, contracts.ResultManifest{
+		Identity:         contracts.IdentityRecord{PrincipalID: "bob", RequestID: req2.RequestID, AttemptID: t2.CurrentAttemptID, Route: contracts.RouteA2A, WorkerID: "opencode", WorkspaceID: "repo-b", A2ATaskID: t2.TaskID},
+		ExecutionStatus:  contracts.StatusUnknown,
+		ValidationStatus: contracts.ValidationNotRun,
+		AcceptanceStatus: contracts.AcceptancePending,
+		Summary:          "lost connection",
+	})
+
+	if _, err := s.SetAcceptance("alice", t1.TaskID, contracts.AcceptanceStatus("bogus")); err == nil {
+		t.Fatalf("expected invalid acceptanceStatus error")
+	}
+	if _, err := s.SetAcceptance("alice", t1.TaskID, contracts.AcceptanceRejected); err != nil {
+		t.Fatalf("SetAcceptance rejected failed: %v", err)
+	}
+
+	if got := s.ListTasks(TaskFilter{}); len(got) != 2 {
+		t.Fatalf("expected 2 total tasks, got %d", len(got))
+	}
+	if got := s.ListTasks(TaskFilter{Status: contracts.StatusUnknown}); len(got) != 1 || got[0].TaskID != t2.TaskID {
+		t.Fatalf("expected 1 unknown task %s, got %+v", t2.TaskID, got)
+	}
+	if got := s.ListTasks(TaskFilter{Acceptance: contracts.AcceptanceRejected}); len(got) != 1 || got[0].TaskID != t1.TaskID {
+		t.Fatalf("expected 1 rejected task %s, got %+v", t1.TaskID, got)
+	}
+	if got := s.ListTasks(TaskFilter{WorkerID: "opencode", WorkspaceID: "repo-b"}); len(got) != 1 || got[0].TaskID != t2.TaskID {
+		t.Fatalf("expected worker/workspace match for %s, got %+v", t2.TaskID, got)
+	}
+	if got := s.ListTasks(TaskFilter{Limit: 1}); len(got) != 1 {
+		t.Fatalf("expected limit 1, got %d", len(got))
+	}
+}

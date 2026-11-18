@@ -134,4 +134,29 @@ func TestRegistryAndManagerAllocation(t *testing.T) {
 	if _, err := os.Stat(alloc1.WorktreePath); !os.IsNotExist(err) {
 		t.Fatalf("expected cleaned worktree to be removed, stat err=%v", err)
 	}
+
+	// PruneWorktrees dry-run and real prune preserve kept entries and remove stale ones
+	dryRep, err := PruneWorktrees(ctx, repo, filepath.Dir(alloc2.WorktreePath), func(dirName string) bool {
+		return strings.HasSuffix(dirName, "keep-me")
+	}, true)
+	if err != nil {
+		t.Fatalf("PruneWorktrees dry-run failed: %v", err)
+	}
+	if len(dryRep.Removed) != 1 || dryRep.Removed[0] != filepath.Base(alloc2.WorktreePath) {
+		t.Fatalf("expected dry-run to mark alloc2 for removal, got %+v", dryRep)
+	}
+	if _, err := os.Stat(alloc2.WorktreePath); err != nil {
+		t.Fatalf("dry-run should not delete worktree: %v", err)
+	}
+
+	realRep, err := PruneWorktrees(ctx, repo, filepath.Dir(alloc2.WorktreePath), nil, false)
+	if err != nil {
+		t.Fatalf("PruneWorktrees failed: %v", err)
+	}
+	if len(realRep.Removed) != 1 {
+		t.Fatalf("expected 1 removed worktree, got %+v", realRep)
+	}
+	if _, err := os.Stat(alloc2.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("expected pruned worktree to be removed, stat err=%v", err)
+	}
 }
